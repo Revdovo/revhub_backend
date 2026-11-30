@@ -1,41 +1,32 @@
 # RevHub backend
 
-Standalone NestJS 11 API for the existing RevHub Supabase project. The frontend stays on its mock service adapters while this backend is developed.
+## Payment environment
 
-## Runtime
+`STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` are backend-only. For local UI flow without Stripe, set `PAYMENT_SKIP_VERIFY=true` with `NODE_ENV=development`; this opens a local payment simulation and logs a warning whenever its verification bypass runs. The setting defaults to `false`, and startup rejects it in production. When using Stripe, configure both Stripe variables and set `PAYMENT_SKIP_VERIFY=false`. Hosted Checkout posts signed events to `/api/payments/webhook`; configure the webhook for `checkout.session.completed` and `checkout.session.expired`.
 
-- Node.js 24 LTS (selected from the implementation environment); NestJS 11 and TypeScript 5.9.
-- Supabase JS is used only in server code. The service-role key never goes to the browser or logs.
-- The project commits `package-lock.json`; use `npm ci` for repeatable installs.
+The marked `TODO(payment-verify)` in `src/payments/payments.service.ts` is the single temporary result-check bypass. Replace it with real payment result verification before deploying. Never bypass raw webhook signature validation, session/order association, amount/currency checks, or event deduplication.
 
-## Local setup
+NestJS API for the RevHub motorcycle marketplace. The frontend uses this API for customer authentication, catalog and vehicle data, favorites, cart, checkout reservations, order history, seller workflows, admin operations, and the optional motorcycle-advisor chatbot.
 
-1. Start the frontend repository's local Supabase stack from `../revhub` with `npm run db:start` and apply its migrations.
-2. Read local API keys from `supabase status`; never use staging or production credentials for local work.
-3. Copy `.env.example` to `.env` and replace the local placeholders with the local Supabase anon and service-role keys. Set `WEB_ORIGIN` to the local frontend origin.
-4. Install dependencies, run `npm run build`, `npm test -- --runInBand`, then `npm run start:dev`.
-5. Liveness is `GET /health/live`, readiness is `GET /health/ready`, API routes use `/api`, local Swagger UI is `/docs`, and the machine-readable schema is `/openapi.json`.
+## Setup
 
-Configuration rejects missing values, invalid ports/URLs, non-local Supabase URLs outside production, and non-HTTPS production URLs/origins. JSON bodies are limited to 64 KiB; DTOs reject unknown fields. Database IDs are validated as PostgreSQL UUID-shaped values, including existing IDs whose version/variant bits are not RFC-conforming. CORS allows only the configured web origin.
+The backend connects to a hosted Supabase project in every environment; local Supabase instances are not supported. Copy `.env.example` to `.env`, then set the project's HTTPS URL, anon key, service-role key, and the frontend origin (`WEB_ORIGIN`, normally `http://localhost:3000` for local frontend development). Use a non-production Supabase project while developing. Never expose the service-role key in the frontend.
 
-## API slices
+Install dependencies, run `npm run build`, and start the API with `npm run start:dev`. Set frontend `VITE_API_URL=http://localhost:3001/api`. Health checks are `/health/live` and `/health/ready`; API docs are `/docs` and `/openapi.json`.
 
-- Public catalog: `GET /api/catalog/models`, `/api/catalog/models/:id`, and `/api/catalog/models/:id/reviews`.
-- Auth: `GET /api/auth/me`; customer profile, order history, review creation, and checkout are scoped to the authenticated Supabase user.
-- Seller/Admin inventory and holds: `/api/inventory`, `/api/inventory/vin/:vin`, and `/api/staff/vehicles/:vehicleId/holds`; lifecycle changes call `hold_vehicle` and `release_hold`.
-- Checkout requires an `Idempotency-Key`, and uses `create_order`; order state changes use `transition_order` and the existing status enum.
-- Staff CRM, task, approval, audit, and settings endpoints are read-only. CRM writes, approval decisions, settings writes, and staff lifecycle operations are deferred because the current schema has no atomic business RPC that couples these mutations with audit logging or safe auth/profile provisioning.
+The SQL migrations under `supabase/migrations/` define the required schema and database functions. Apply them to the hosted project only through the project's reviewed migration workflow; this repository does not reset or seed a database.
 
-## Product/schema limitations
+## API capabilities
 
-Favorites and cart have no persisted representation. Checkout does not accept or persist a name, phone, identity number, province, or delivery address. The API currently creates orders with zero deposit and empty fee/checkout snapshots; deposit and fee semantics require product approval. Seller hold expiry is sourced from `seller_hold_hours` inside the existing RPC (48 hours by current migration), not the prototype's four-hour default. The current API does not process money or introduce `PAID`/`REFUNDED` states.
+- Auth: signup, signin, refresh, signout, current profile; role enforcement is derived from the server-side profile.
+- Catalog: model listing/detail/reviews and inventory availability.
+- Customer: profile, persistent favorites/cart, checkout reservation, order history/detail, review submission.
+- Seller: scoped inventory/holds, assigned orders and status transitions, CRM leads/tasks/outcomes, approval requests.
+- Admin: products, vehicle inventory, customers/orders, staff provisioning and handover/deactivation, settings, approval decisions and audit history.
+- Chatbot: public sessions and advice, with admin provider/model settings, quota controls, and catalog tools. The chatbot remains unavailable until its runtime database access and enablement are configured.
 
-## Verification
+All writes use authenticated API operations and server-side validation. Staff mutations use an atomic audited database function. Checkout requires an `Idempotency-Key`; it reserves authoritative inventory and assigns new orders to a seller when one is active. Payment is not collected, and no payment state is represented.
 
-- `npm run test:node` runs the 12 policy/config/SQLSTATE tests.
-- `npm test -- --runInBand` runs unit tests; local-dependent suites are skipped unless `REVHUB_API_URL` and fixture variables are set.
-- `npm run test:local` builds the backend, obtains local Supabase credentials in memory, provisions temporary local fixtures, runs integration/smoke tests, and cleans the created order/vehicle fixtures.
-- `npm run db:test` in `../revhub` runs the existing SQL policy and concurrency suite. Its latest attempt stopped during user seeding with Supabase HTTP 403 `Missing signature`; the SQL suite was not reached. Check local `.env` credentials against the running Supabase project before retrying.
-- The Docker image was built and smoke-checked locally as non-root. Results and the current SQL-test blocker are in `docs/verification.md`.
+## Configuration and safety
 
-No staging/production project, credentials, migrations, or deployment are part of this work.
+The service-role key is server-only. Supabase URLs must use HTTPS and a non-local host in all environments; CORS is restricted to `WEB_ORIGIN`, which must use HTTPS in production. DTO validation rejects unknown fields. The application reads and writes the configured hosted project's data.

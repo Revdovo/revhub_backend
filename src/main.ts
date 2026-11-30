@@ -13,8 +13,9 @@ async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule, { bodyParser: false, bufferLogs: true });
   const config = app.get(ConfigService);
   app.use(helmet());
+  app.use('/api/payments/webhook', express.raw({ type: 'application/json', limit: '256kb' }));
   app.use(express.json({ limit: '64kb' }));
-  app.enableCors({ origin: config.getOrThrow<string>('WEB_ORIGIN'), credentials: false, methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Request-Id'] });
+  app.enableCors({ origin: config.getOrThrow<string>('WEB_ORIGIN'), credentials: false, methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Request-Id'] });
   app.setGlobalPrefix('api', { exclude: ['health/live', 'health/ready'] });
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true, forbidUnknownValues: true, transformOptions: { enableImplicitConversion: false } }));
   app.useGlobalFilters(new ApiExceptionFilter());

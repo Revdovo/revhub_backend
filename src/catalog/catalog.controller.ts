@@ -9,6 +9,7 @@ import { CatalogService } from './catalog.service';
 export class CatalogController {
   constructor(private readonly catalog: CatalogService) {}
   @Public() @Get() @ApiOperation({ summary: 'List active catalog models' }) list(@Query() query: CatalogQueryDto) { return this.catalog.list(query); }
+  @Public() @Get('checkout-config') @ApiOperation({ summary: 'Get public deposit and temporary hold values' }) checkoutConfig() { return this.catalog.checkoutConfig(); }
   @Public() @Get(':id/reviews') reviews(@Param('id', ParseUUIDPipe) id: string) { return this.catalog.reviews(id); }
   @Public() @Get(':id') @ApiOperation({ summary: 'Get model, variants, images and availability' }) detail(@Param('id', ParseUUIDPipe) id: string) { return this.catalog.detail(id); }
 }

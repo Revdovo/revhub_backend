@@ -4,5 +4,6 @@ import { ApprovalsController } from './approvals.controller';
 import { CrmController } from './crm.controller';
 import { StaffRepository } from './staff.repository';
 import { StaffService } from './staff.service';
-@Module({ controllers: [AdminController, ApprovalsController, CrmController], providers: [StaffRepository, StaffService] })
+import { InventoryModule } from '../inventory/inventory.module';
+@Module({ imports: [InventoryModule], controllers: [AdminController, ApprovalsController, CrmController], providers: [StaffRepository, StaffService] })
 export class StaffModule {}

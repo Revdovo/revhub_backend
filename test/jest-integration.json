@@ -1,7 +1,0 @@
-{
-  "rootDir": "..",
-  "testRegex": ".integration-spec.ts$",
-  "transform": { "^.+\\.(t|j)s$": ["ts-jest", { "tsconfig": "tsconfig.spec.json" }] },
-  "testEnvironment": "node",
-  "testTimeout": 30000
-}
