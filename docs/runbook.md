@@ -1,22 +1,20 @@
 # Operations runbook
 
-## Local start
+## Start the API
 
-1. Start the existing local Supabase project from `../revhub` with `npm run db:start`.
-2. Obtain local keys from `supabase status`; use only local credentials.
-3. Copy `.env.example` to `.env`, fill local keys, and set the frontend origin.
-4. Run `npm ci`, `npm run build`, `npm test -- --runInBand`, then `npm run start:dev`.
-5. Confirm `/health/live`, `/health/ready`, and `/openapi.json`. Swagger UI is available at `/docs` outside production.
+1. Configure `.env` from `.env.example` with the HTTPS URL and keys for a hosted, non-production Supabase project. Local Supabase URLs are rejected in all environments.
+2. Keep the service-role key on the backend. Set `WEB_ORIGIN` to the frontend origin.
+3. Configure frontend `VITE_API_URL=http://localhost:3001/api` and start the API with `npm run start:dev`.
+4. Confirm `/health/live`, `/health/ready`, and `/openapi.json`; `/docs` serves Swagger.
 
-## Health interpretation
+## Schema and data safety
+
+The API uses the configured hosted Supabase project's actual data. This repository does not run database resets, seeds, or database integration tests. Apply `supabase/migrations/` only via a reviewed migration process after backup and compatibility checks. Use separate hosted projects for development/staging and production; never test destructive behavior against production.
+
+## Health and incidents
 
 - `GET /health/live` confirms the process can answer requests.
-- `GET /health/ready` makes a minimal `system_configs` query using the server client; it returns only `ok` or a sanitized unavailable response.
+- `GET /health/ready` checks database connectivity and returns a sanitized status.
+- Use `X-Request-Id` to correlate an API error with logs. Do not log tokens, identity numbers, phone/address payloads, or raw Supabase errors.
 
-## Incident checks
-
-Use `X-Request-Id` to correlate a sanitized API error with application logs. Logs include request ID, status and stable error code only; they must not include bearer tokens, identity numbers, phone/address payloads, or raw Supabase errors. For Supabase outages, verify local/host network reachability and secret-manager injection without printing secret values.
-
-## Staff/API limits
-
-CRM, approval, settings, and audit reads are available by role/assignment. Mutations that lack an existing atomic business RPC are intentionally deferred. Checkout currently stores no personal delivery or identity fields and uses zero deposit and empty fees; do not represent the API as a complete retail checkout until product decisions are approved.
+Checkout charges the configured Stripe deposit and reconciles payment state only through verified Stripe webhooks. Use Stripe test mode for staging. The AI assistant is a separate external-provider integration and should be enabled only after a backend provider key, a valid reader JWT, and an Admin-selected model are configured. Never test a production payment with test-mode assumptions.

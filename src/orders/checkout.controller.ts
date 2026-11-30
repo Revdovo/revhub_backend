@@ -12,6 +12,7 @@ export class CheckoutController {
   create(@Body() body: CheckoutDto, @Headers() headers: Record<string, string | undefined>, @CurrentUser() user: RequestPrincipal) {
     const key = headers['idempotency-key'];
     if (!key || key.length > 128 || !/^[A-Za-z0-9._:-]{8,128}$/.test(key)) throw new BadRequestException('A valid Idempotency-Key is required');
-    return this.orders.checkout(body.variantId, key, user);
+    const { variantId, ...checkout } = body;
+    return this.orders.checkout(variantId, key, checkout, user);
   }
 }

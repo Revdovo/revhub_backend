@@ -1,19 +1,215 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { SupabaseService } from '../common/supabase/supabase.service';
+import { productImageUrl } from '../common/supabase/product-image';
+import { ProductImageStorageNotConfiguredException } from '../common/errors/product-image-storage.exception';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
 
 const CONFIG_KEYS = ['seller_hold_hours', 'checkout_hold_minutes', 'min_deposit_amount', 'avg_gas_price_per_liter'];
+const PRODUCT_IMAGE_BUCKET = 'product-images';
+type ProductImageUpload = { buffer: Buffer; contentType: string; extension: string };
+
+function isMissingProductImageBucket(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const storageError = error as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown };
+  const notFound = storageError.status === 404 || storageError.statusCode === '404';
+  const bucketMissing = storageError.code === 'BucketNotFound'
+    || (typeof storageError.message === 'string' && /bucket not found/i.test(storageError.message));
+  return notFound && bucketMissing;
+}
+
 @Injectable()
 export class StaffRepository {
+  private readonly logger = new Logger(StaffRepository.name);
+
   constructor(private readonly supabase: SupabaseService) {}
 
-  async leads(user: RequestPrincipal, page: number, pageSize: number) {
+  async testRideRequests(page: number, pageSize: number, status?: string) {
+    let query = this.supabase.client.from('test_ride_requests').select('id,contact_name,contact_phone,product_model_id,preferred_showroom,preferred_time_window,status,staff_note,created_at', { count: 'exact' });
+    if (status) query = query.eq('status', status);
+    const { data, error, count } = await query.order('created_at', { ascending: false }).range((page - 1) * pageSize, page * pageSize - 1);
+    if (error) throw error;
+    return { items: data ?? [], total: count ?? 0, page, pageSize };
+  }
+
+  async updateTestRideRequest(actorId: string, id: string, status: string, note?: string) {
+    const { data, error } = await this.supabase.client.rpc('staff_update_test_ride_request', { p_actor: actorId, p_request_id: id, p_status: status, p_note: note ?? null });
+    if (error) throw error;
+    return data;
+  }
+
+  private async mutate(actorId: string, action: string, entityId?: string, data: Record<string, unknown> = {}) {
+    const { data: result, error } = await this.supabase.client.rpc('revhub_staff_mutation', { p_actor: actorId, p_action: action, p_entity_id: entityId ?? null, p_data: data });
+    if (error) throw error;
+    return result;
+  }
+
+  async productList(query?: string) {
+    let request = this.supabase.client.from('product_models').select('id,slug,name,name_en,brand,category,category_en,base_price,specs,description,description_en,highlight_reason,highlight_reason_en,model_year,is_active,is_new_arrival,is_best_seller,rating,reviews_count,product_variants(id,color),product_images(id,source_url,storage_path,alt_text,sort_order)', { count: 'exact' }).is('deleted_at', null);
+    if (query) request = request.or(`name.ilike.%${query}%,name_en.ilike.%${query}%,slug.ilike.%${query}%`);
+    const { data, error } = await request.order('name');
+    if (error) throw error;
+    return (data ?? []).map((product) => ({
+      ...product,
+      product_images: (product.product_images ?? []).map((image) => ({ ...image, source_url: productImageUrl(this.supabase, image) })),
+    }));
+  }
+  async product(id: string) {
+    const { data, error } = await this.supabase.client.from('product_models').select('id,slug,name,name_en,brand,category,category_en,base_price,specs,description,description_en,highlight_reason,highlight_reason_en,model_year,is_active,is_new_arrival,is_best_seller,rating,reviews_count,product_variants(id,color),product_images(id,source_url,storage_path,alt_text,sort_order)').eq('id', id).is('deleted_at', null).maybeSingle();
+    if (error) throw error;
+    if (!data) return data;
+    return {
+      ...data,
+      product_images: (data.product_images ?? []).map((image) => ({ ...image, source_url: productImageUrl(this.supabase, image) })),
+    };
+  }
+  updateProduct(actorId: string, id: string, patch: Record<string, unknown>) {
+    return this.supabase.client.rpc('revhub_admin_update_product', { p_actor: actorId, p_product_id: id, p_data: patch }).then(({ data, error }) => {
+      if (error) throw error;
+      return data;
+    });
+  }
+  async uploadProductImages(productId: string, files: ProductImageUpload[]) {
+    const { data: product, error: productError } = await this.supabase.client.from('product_models').select('id').eq('id', productId).is('deleted_at', null).maybeSingle();
+    if (productError) throw productError;
+    if (!product) throw new NotFoundException('Product not found');
+
+    const { data: lastImage, error: imagesError } = await this.supabase.client.from('product_images').select('sort_order').eq('product_model_id', productId).order('sort_order', { ascending: false }).limit(1).maybeSingle();
+    if (imagesError) throw imagesError;
+    const firstSortOrder = (lastImage?.sort_order ?? -1) + 1;
+    const storage = this.supabase.client.storage.from(PRODUCT_IMAGE_BUCKET);
+    const storagePaths: string[] = [];
+
+    try {
+      for (const file of files) {
+        const path = `${productId}/${randomUUID()}.${file.extension}`;
+        const { error } = await storage.upload(path, file.buffer, { contentType: file.contentType, upsert: false });
+        if (error) {
+          if (isMissingProductImageBucket(error)) {
+            this.logger.error('Supabase Storage reported that bucket "product-images" does not exist. Check storage.buckets and confirm the backend SUPABASE_URL points to this project.');
+            throw new ProductImageStorageNotConfiguredException();
+          }
+          throw error;
+        }
+        storagePaths.push(path);
+      }
+
+      const rows = storagePaths.map((storage_path, index) => ({
+        product_model_id: productId,
+        storage_path,
+        sort_order: firstSortOrder + index,
+      }));
+      const { data: images, error: insertError } = await this.supabase.client.from('product_images').insert(rows).select('id,storage_path,sort_order');
+      if (insertError) throw insertError;
+      if (!images || images.length !== files.length) throw new Error('Product image records were not returned after insert.');
+
+      return {
+        images: images.map((image) => ({
+          id: image.id,
+          url: storage.getPublicUrl(image.storage_path).data.publicUrl,
+          sortOrder: image.sort_order,
+        })),
+      };
+    } catch (error) {
+      if (!storagePaths.length) throw error;
+      let cleanupError: Error | null = null;
+      try {
+        const { error: removalError } = await storage.remove(storagePaths);
+        cleanupError = removalError;
+      } catch (removalError) {
+        cleanupError = removalError instanceof Error ? removalError : new Error('Storage cleanup failed.');
+      }
+      if (cleanupError) {
+        this.logger.error(`Failed to clean up product image objects after an unsuccessful upload: ${cleanupError.message}`);
+        throw new InternalServerErrorException('Image upload failed and temporary files could not be removed. Please contact support.');
+      }
+      throw error;
+    }
+  }
+  createVehicle(actorId: string, input: { vin: string; variantId: string }) { return this.mutate(actorId, 'create_vehicle', undefined, input); }
+  updateVehicle(actorId: string, id: string, patch: Record<string, unknown>) { return this.mutate(actorId, 'update_vehicle', id, patch); }
+  deactivateVehicle(actorId: string, id: string) { return this.mutate(actorId, 'deactivate_vehicle', id); }
+  recordTaskOutcome(actorId: string, id: string, input: Record<string, unknown>) { return this.mutate(actorId, 'task_outcome', id, input); }
+  reassignLead(actorId: string, id: string, ownerSellerId: string) { return this.mutate(actorId, 'reassign_lead', id, { ownerSellerId }); }
+  createApproval(actorId: string, input: Record<string, unknown>) { return this.mutate(actorId, 'create_approval', undefined, input); }
+  decideApproval(actorId: string, id: string, input: Record<string, unknown>) { return this.mutate(actorId, 'decide_approval', id, input); }
+
+  async updateSettings(actorId: string, patch: { reservationHoldHours?: number; minDepositAmount?: number; avgGasPricePerLiter?: number }) {
+    const values: Record<string, number> = {};
+    if (patch.reservationHoldHours !== undefined) values.seller_hold_hours = patch.reservationHoldHours;
+    if (patch.minDepositAmount !== undefined) values.min_deposit_amount = patch.minDepositAmount;
+    if (patch.avgGasPricePerLiter !== undefined) values.avg_gas_price_per_liter = patch.avgGasPricePerLiter;
+    await this.mutate(actorId, 'update_settings', undefined, values);
+    return this.settings();
+  }
+
+  async staffList() {
+    const { data: profiles, error } = await this.supabase.client.from('user_profiles').select('id,role,full_name,phone,department,deleted_at').in('role', ['SELLER','ADMIN']).order('full_name');
+    if (error) throw error;
+    const { data: users, error: usersError } = await this.supabase.client.auth.admin.listUsers({ page: 1, perPage: 1000 });
+    if (usersError) throw usersError;
+    const sellerIds = (profiles ?? []).filter((profile) => profile.role === 'SELLER').map((profile) => profile.id);
+    let leads: Array<{ id: string; owner_seller_id: string }> = [];
+    if (sellerIds.length) {
+      const { data, error: leadsError } = await this.supabase.client.from('leads').select('id,owner_seller_id').in('owner_seller_id', sellerIds);
+      if (leadsError) throw leadsError;
+      leads = data ?? [];
+    }
+    return (profiles ?? []).map((profile) => ({ ...profile, email: users.users.find((user) => user.id === profile.id)?.email ?? '', status: profile.deleted_at ? 'INACTIVE' : 'ACTIVE', assigned_lead_ids: (leads ?? []).filter((lead) => lead.owner_seller_id === profile.id).map((lead) => lead.id) }));
+  }
+  async createStaff(actorId: string, input: { email: string; name: string; phone: string; department?: string }) {
+    const { data, error } = await this.supabase.client.auth.admin.inviteUserByEmail(input.email.toLowerCase(), { data: { full_name: input.name, phone: input.phone } });
+    if (error) throw error;
+    if (!data.user) throw new Error('Supabase did not create the invited user');
+    try { return { ...await this.mutate(actorId, 'promote_to_seller', data.user.id, { fullName: input.name, phone: input.phone, department: input.department ?? '' }) as Record<string, unknown>, email: data.user.email }; }
+    catch (cause) { await this.supabase.client.auth.admin.deleteUser(data.user.id); throw cause; }
+  }
+  async updateStaff(actorId: string, id: string, patch: { name?: string; email?: string; phone?: string; department?: string }) {
+    const { data: result, error } = await this.supabase.client.auth.admin.getUserById(id); if (error) throw error;
+    if (patch.email && result.user) { const { error: emailError } = await this.supabase.client.auth.admin.updateUserById(id, { email: patch.email.toLowerCase() }); if (emailError) throw emailError; }
+    const updated = await this.mutate(actorId, 'update_staff', id, { fullName: patch.name, phone: patch.phone, department: patch.department });
+    return { ...(updated as Record<string, unknown>), email: patch.email ?? result.user?.email ?? '' };
+  }
+  deactivateStaff(actorId: string, id: string, replacementSellerId: string) { return this.mutate(actorId, 'deactivate_staff', id, { replacementSellerId }); }
+
+  async adminOrders(page: number, pageSize: number, actor?: RequestPrincipal) {
+    let query = this.supabase.client.from('orders').select('id,buyer_id,assigned_seller_id,order_code,status,total_amount,deposit_amount,checkout_snapshot,created_at,order_items(id,product_id,product_name_snapshot,variant_snapshot,base_price,total_amount)', { count: 'exact' }).is('deleted_at', null);
+    if (actor?.role === 'SELLER') query = query.eq('assigned_seller_id', actor.userId);
+    const from = (page - 1) * pageSize; const { data, error, count } = await query.order('created_at', { ascending: false }).range(from, from + pageSize - 1); if (error) throw error;
+    return { data: data ?? [], page, pageSize, total: count ?? 0 };
+  }
+  async customers(page: number, pageSize: number, queryText?: string) {
+    let query = this.supabase.client.from('user_profiles').select('id,role,full_name,phone,created_at', { count: 'exact' }).eq('role','CUSTOMER').is('deleted_at', null);
+    if (queryText) query = query.or(`full_name.ilike.%${queryText}%,phone.ilike.%${queryText}%`);
+    const from = (page - 1) * pageSize; const { data, error, count } = await query.order('created_at', { ascending: false }).range(from, from + pageSize - 1); if (error) throw error;
+    return { data: data ?? [], page, pageSize, total: count ?? 0 };
+  }
+  async customer(id: string) {
+    const { data, error } = await this.supabase.client.from('user_profiles').select('id,role,full_name,phone,created_at,orders(id,order_code,status,total_amount,created_at)').eq('id', id).eq('role','CUSTOMER').is('deleted_at', null).maybeSingle();
+    if (error) throw error;
+    return data;
+  }
+
+  async leads(user: RequestPrincipal, page: number, pageSize: number, search?: string, status?: string) {
     let query = this.supabase.client.from('leads').select('id,customer_id,owner_seller_id,name,phone,status,notes,created_at,updated_at', { count: 'exact' });
     if (user.role !== 'ADMIN') query = query.eq('owner_seller_id', user.userId);
+    if (search) {
+      const term = search.trim().replace(/[%_,().]/g, '');
+      if (term) query = query.or(`name.ilike.%${term}%,phone.ilike.%${term}%`);
+    }
+    if (status) query = query.eq('status', status);
     const from = (page - 1) * pageSize;
     const { data, error, count } = await query.order('updated_at', { ascending: false }).range(from, from + pageSize - 1);
     if (error) throw error;
     return { data: data ?? [], page, pageSize, total: count ?? 0 };
+  }
+
+  async lead(user: RequestPrincipal, id: string) {
+    let query = this.supabase.client.from('leads').select('id,customer_id,owner_seller_id,name,phone,status,notes,created_at,updated_at,lead_orders(order_id)');
+    if (user.role !== 'ADMIN') query = query.eq('owner_seller_id', user.userId);
+    const { data, error } = await query.eq('id', id).maybeSingle();
+    if (error) throw error;
+    return data;
   }
 
   async tasks(user: RequestPrincipal, page: number, pageSize: number) {

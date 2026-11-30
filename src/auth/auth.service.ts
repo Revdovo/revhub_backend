@@ -1,14 +1,83 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, UnauthorizedException, BadRequestException, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseService } from '../common/supabase/supabase.service';
+import { SUPABASE_AUTH_CLIENT_FACTORY } from '../common/supabase/supabase.token';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
+import type { SignInDto, SignUpDto } from './auth.dto';
 
 @Injectable()
 export class AuthService {
-  constructor(private readonly supabase: SupabaseService) {}
-  async me(principal: RequestPrincipal) {
-    const { data, error } = await this.supabase.client.from('user_profiles').select('id,role,full_name,phone,department').eq('id', principal.userId).is('deleted_at', null).maybeSingle();
+  private readonly logger = new Logger(AuthService.name);
+  constructor(
+    private readonly supabase: SupabaseService,
+    @Inject(SUPABASE_AUTH_CLIENT_FACTORY) private readonly createAuthClient: () => SupabaseClient,
+    private readonly config?: ConfigService,
+  ) {}
+
+  async requestPasswordReset(email: string) {
+    try {
+      const redirectTo = `${this.config?.get<string>('WEB_ORIGIN') ?? this.config?.getOrThrow<string>('WEB_ORIGIN') ?? ''}/reset-password`;
+      await this.createAuthClient().auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo });
+    } catch {
+      // Keep the response uniform; provider details can reveal whether an account exists.
+      this.logger.warn('Password recovery request could not be completed');
+    }
+    return { accepted: true };
+  }
+
+  async completePasswordReset(newPassword: string, principal: RequestPrincipal) {
+    if (newPassword.length < 8 || newPassword.length > 128) throw new BadRequestException('Password must be between 8 and 128 characters');
+    const { error } = await this.supabase.client.auth.admin.updateUserById(principal.userId, { password: newPassword });
+    if (error) throw new UnauthorizedException('Password recovery session is invalid or expired');
+    return { updated: true };
+  }
+  async changePassword(currentPassword: string, newPassword: string, principal: RequestPrincipal) {
+    if (newPassword.length < 8 || newPassword.length > 128) throw new BadRequestException('Password must be between 8 and 128 characters');
+    const { data, error } = await this.supabase.client.auth.admin.getUserById(principal.userId);
+    if (error || !data.user?.email) throw new UnauthorizedException('Current password is incorrect');
+    const { error: verificationError } = await this.createAuthClient().auth.signInWithPassword({ email: data.user.email, password: currentPassword });
+    if (verificationError) throw new UnauthorizedException('Current password is incorrect');
+    const { error: updateError } = await this.supabase.client.auth.admin.updateUserById(principal.userId, { password: newPassword });
+    if (updateError) throw new BadRequestException('Password could not be updated');
+    return { updated: true };
+  }
+  async signUp(input: SignUpDto) {
+    const { data, error } = await this.createAuthClient().auth.signUp({
+      email: input.email.trim().toLowerCase(), password: input.password,
+      options: { data: { full_name: input.fullName.trim(), phone: input.phone.trim(), role: 'CUSTOMER' } },
+    });
+    if (error) throw new BadRequestException(error.message);
+    return { user: data.user ? { id: data.user.id, email: data.user.email, role: 'CUSTOMER' } : null, session: data.session, needsEmailConfirmation: !data.session };
+  }
+  async signIn(input: SignInDto) {
+    const { data, error } = await this.createAuthClient().auth.signInWithPassword({ email: input.email.trim().toLowerCase(), password: input.password });
+    if (error || !data.session || !data.user) throw new UnauthorizedException('Email or password is incorrect');
+    const { data: profile, error: profileError } = await this.supabase.client.from('user_profiles').select('role,full_name,phone,department').eq('id', data.user.id).is('deleted_at', null).maybeSingle();
+    if (profileError) throw profileError;
+    if (!profile) throw new UnauthorizedException('Account profile is unavailable');
+    return { user: { id: data.user.id, email: data.user.email, ...profile }, session: data.session };
+  }
+  async refresh(refreshToken: string) {
+    const { data, error } = await this.createAuthClient().auth.refreshSession({ refresh_token: refreshToken });
+    if (error || !data.session) throw new UnauthorizedException('Session expired; please sign in again');
+    return { session: data.session };
+  }
+  async signOut(authorization?: string) {
+    const token = authorization?.match(/^Bearer\s+([^\s]+)$/i)?.[1];
+    if (!token) throw new UnauthorizedException('Authentication required');
+    const { error } = await this.supabase.client.auth.admin.signOut(token, 'local');
     if (error) throw error;
+    return { signedOut: true };
+  }
+  async me(principal: RequestPrincipal) {
+    const [{ data, error }, { data: auth, error: authError }] = await Promise.all([
+      this.supabase.client.from('user_profiles').select('id,role,full_name,phone,department').eq('id', principal.userId).is('deleted_at', null).maybeSingle(),
+      this.supabase.client.auth.admin.getUserById(principal.userId),
+    ]);
+    if (error) throw error;
+    if (authError) throw authError;
     if (!data) throw new NotFoundException('Profile not found');
-    return data;
+    return { ...data, email: auth.user?.email ?? '' };
   }
 }

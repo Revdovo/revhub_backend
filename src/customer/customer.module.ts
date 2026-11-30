@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { CustomerController } from './customer.controller';
 import { CustomerService } from './customer.service';
-@Module({ controllers: [CustomerController], providers: [CustomerService], exports: [CustomerService] })
+import { OrdersModule } from '../orders/orders.module';
+@Module({ imports: [OrdersModule], controllers: [CustomerController], providers: [CustomerService], exports: [CustomerService] })
 export class CustomerModule {}
