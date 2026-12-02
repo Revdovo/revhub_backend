@@ -23,8 +23,8 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
   await app.listen(config.getOrThrow<number>('PORT'), '0.0.0.0');
   const server = app.getHttpServer() as Server;
-  server.requestTimeout = 15_000;
-  server.headersTimeout = 20_000;
+  server.requestTimeout = 60_000;
+  server.headersTimeout = 65_000;
   server.keepAliveTimeout = 5_000;
 }
 

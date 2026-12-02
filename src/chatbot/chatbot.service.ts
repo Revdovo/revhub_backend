@@ -1,6 +1,7 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { Injectable, BadRequestException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { SupabaseService } from '../common/supabase/supabase.service';
 import { configuredProvider, normalizeProviderError, MockProvider, GoogleGeminiProvider, OpenAICompatibleProvider, type LlmProvider } from './llm.provider';
 import { LlmQuotaService } from './llm-quota.service';
 import { inspectChatbotReaderToken, type ChatbotReaderTokenIssue } from './chatbot-reader-token';
@@ -264,6 +265,7 @@ export class ChatbotService {
     mock: MockProvider,
     google: GoogleGeminiProvider,
     openrouter: OpenAICompatibleProvider,
+    @Optional() private readonly supabase?: SupabaseService,
   ) {
     this.catalog = createClient(config.getOrThrow('SUPABASE_URL'), config.getOrThrow('SUPABASE_ANON_KEY'), {
       auth: { autoRefreshToken: false, persistSession: false },
@@ -299,7 +301,8 @@ export class ChatbotService {
   }
 
   async createTestRideRequest(input: { name: string; phone: string; productModelId?: string; preferredShowroom?: string; preferredTimeWindow: string; idempotencyKey: string }) {
-    const { data, error } = await this.catalog.rpc('create_test_ride_request', {
+    const client = this.supabase?.client ?? this.catalog;
+    const { data, error } = await client.rpc('create_test_ride_request', {
       p_name: input.name,
       p_phone: input.phone,
       p_product_model_id: input.productModelId ?? null,

@@ -6,7 +6,7 @@ import { Roles } from '../common/auth/roles.decorator';
 import { StaffService } from './staff.service';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
-import { ApprovalDecisionDto, LeadReassignDto, ProductPatchDto, SettingsPatchDto, StaffCreateDto, StaffPatchDto, VehicleCreateDto, VehiclePatchDto, HandoverDto } from './staff.dto';
+import { ApprovalDecisionDto, CustomerQueryDto, LeadReassignDto, ProductPatchDto, SettingsPatchDto, StaffCreateDto, StaffPatchDto, VehicleCreateDto, VehiclePatchDto, HandoverDto } from './staff.dto';
 import { InventoryQueryDto } from '../inventory/inventory.dto';
 import { InventoryService } from '../inventory/inventory.service';
 import type { UploadedProductImage } from './uploaded-product-image';
@@ -33,7 +33,7 @@ export class AdminController {
   @Roles('ADMIN') @Post('inventory') createVehicle(@Body() body: VehicleCreateDto, @CurrentUser() user: RequestPrincipal) { return this.staff.createVehicle(user, { vin: body.vin, variantId: body.variantId }); }
   @Roles('ADMIN') @Patch('inventory/:id') updateVehicle(@Param('id', ParseUUIDPipe) id: string, @Body() body: VehiclePatchDto, @CurrentUser() user: RequestPrincipal) { return this.staff.updateVehicle(user, id, body as Record<string, unknown>); }
   @Roles('ADMIN') @Delete('inventory/:id') deactivateVehicle(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: RequestPrincipal) { return this.staff.deactivateVehicle(user, id); }
-  @Roles('ADMIN') @Get('customers') customers(@Query() query: PaginationQueryDto, @Query('q') text?: string) { return this.staff.customers(query.page, query.pageSize, text); }
+  @Roles('ADMIN') @Get('customers') customers(@Query() query: CustomerQueryDto) { return this.staff.customers(query.page, query.pageSize, query.q); }
   @Roles('ADMIN') @Get('customers/:id') customer(@Param('id', ParseUUIDPipe) id: string) { return this.staff.customer(id); }
   @Roles('ADMIN') @Get('staff') staffList() { return this.staff.staffList(); }
   @Roles('ADMIN') @Post('staff') createStaff(@Body() body: StaffCreateDto, @CurrentUser() user: RequestPrincipal) { return this.staff.createStaff(user, body); }

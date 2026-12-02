@@ -81,7 +81,10 @@ export class ApiExceptionFilter implements ExceptionFilter {
     }
 
     response.setHeader('X-Request-Id', requestId);
-    if (result.statusCode >= 500) this.logger.error(JSON.stringify({ requestId, statusCode: result.statusCode, code: result.code }));
+    if (result.statusCode >= 500) {
+      const errorType = exception instanceof Error ? exception.name : 'UnknownError';
+      this.logger.error(JSON.stringify({ requestId, statusCode: result.statusCode, code: result.code, errorType }));
+    }
     response.status(result.statusCode).json({ ...result, requestId });
   }
 }

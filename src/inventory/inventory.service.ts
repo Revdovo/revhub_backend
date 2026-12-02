@@ -47,6 +47,17 @@ export class InventoryService {
     if (error) throw error;
     return data;
   }
+  async convertHoldToOrder(holdId: string, principal: RequestPrincipal, input: { province?: string; paperworkPackage?: 'SELF' | 'FULL'; identityNumber?: string }) {
+    const { data, error } = await this.supabase.client.rpc('convert_hold_to_order', {
+      p_hold_id: holdId,
+      p_actor_id: principal.userId,
+      p_province: input.province ?? 'TP. Hồ Chí Minh',
+      p_paperwork_package: input.paperworkPackage ?? 'SELF',
+      p_identity_number: input.identityNumber ?? '',
+    }).single();
+    if (error) throw error;
+    return data;
+  }
   async releaseHold(holdId: string, principal: RequestPrincipal) {
     const { data: hold, error: lookupError } = await this.supabase.client.from('vehicle_holds').select('id,holder_id,status').eq('id', holdId).maybeSingle();
     if (lookupError) throw lookupError;
@@ -59,6 +70,8 @@ export class InventoryService {
     return data;
   }
   async listHolds(query: { page: number; pageSize: number; status: string }, principal: RequestPrincipal) {
+    const { error: expireError } = await this.supabase.client.rpc('expire_holds');
+    if (expireError) throw expireError;
     let request = this.supabase.client.from('vehicle_holds').select('id,vehicle_id,holder_id,reason,customer_name,customer_phone,deposit_amount,expires_at,status,created_at,vehicle:individual_vehicles!inner(vin,status,product_variants!inner(color,product_models!inner(name,brand)))', { count: 'exact' }).eq('status', query.status);
     if (principal.role !== 'ADMIN') request = request.eq('holder_id', principal.userId);
     const from = (query.page - 1) * query.pageSize;

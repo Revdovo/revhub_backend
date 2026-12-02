@@ -3,6 +3,10 @@ import { IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsStri
 import { Type } from 'class-transformer';
 import { PaginationQueryDto } from '../common/dto/pagination.dto';
 
+export class CustomerQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional({ maxLength: 80 }) @IsOptional() @IsString() @MaxLength(80) q?: string;
+}
+
 export class LeadQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional({ maxLength: 80 }) @IsOptional() @IsString() @MaxLength(80) @Matches(/^[\p{L}\p{N} .'+()-]+$/u) q?: string;
   @ApiPropertyOptional({ enum: ['ACTIVE', 'INVALID_PHONE', 'LOST_CUSTOMER'] }) @IsOptional() @IsIn(['ACTIVE', 'INVALID_PHONE', 'LOST_CUSTOMER']) status?: string;
@@ -32,11 +36,11 @@ export class ProductPatchDto {
 
 export class VehicleCreateDto {
   @ApiProperty({ format: 'uuid' }) @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) variantId!: string;
-  @ApiProperty({ maxLength: 17 }) @IsString() @MaxLength(17) @Matches(/^[A-Za-z0-9-]+$/) vin!: string;
+  @ApiProperty({ minLength: 17, maxLength: 17, description: '17-character ISO 3779 VIN' }) @IsString() @Matches(/^[A-HJ-NPR-Z0-9]{17}$/i) vin!: string;
 }
 export class VehiclePatchDto {
   @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) variantId?: string;
-  @ApiPropertyOptional({ maxLength: 17 }) @IsOptional() @IsString() @MaxLength(17) @Matches(/^[A-Za-z0-9-]+$/) vin?: string;
+  @ApiPropertyOptional({ minLength: 17, maxLength: 17, description: '17-character ISO 3779 VIN' }) @IsOptional() @IsString() @Matches(/^[A-HJ-NPR-Z0-9]{17}$/i) vin?: string;
 }
 export class TaskOutcomeDto {
   @ApiProperty({ enum: ['CONTACTED','CALL_BACK','NO_ANSWER','INVALID_PHONE','LOST_CUSTOMER'] }) @IsIn(['CONTACTED','CALL_BACK','NO_ANSWER','INVALID_PHONE','LOST_CUSTOMER']) outcome!: string;
@@ -46,8 +50,8 @@ export class TaskOutcomeDto {
 export class ApprovalCreateDto {
   @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) leadId?: string;
   @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) vehicleId?: string;
-  @ApiProperty({ enum: ['DISCOUNT','HOLD_EXTENSION'] }) @IsIn(['DISCOUNT','HOLD_EXTENSION']) type!: string;
-  @ApiProperty({ minimum: 0 }) @Type(() => Number) @IsNumber() @Min(0) @Max(1000000000) requestedValue!: number;
+  @ApiProperty({ enum: ['HOLD_EXTENSION'] }) @IsIn(['HOLD_EXTENSION']) type!: string;
+  @ApiProperty({ minimum: 1, maximum: 168 }) @Type(() => Number) @IsNumber() @Min(1) @Max(168) requestedValue!: number;
   @ApiProperty({ maxLength: 1000 }) @IsString() @MaxLength(1000) reason!: string;
 }
 export class ApprovalDecisionDto {
@@ -55,8 +59,9 @@ export class ApprovalDecisionDto {
   @ApiPropertyOptional({ maxLength: 1000 }) @IsOptional() @IsString() @MaxLength(1000) reason?: string;
 }
 export class SettingsPatchDto {
-  @ApiPropertyOptional({ minimum: 0 }) @IsOptional() @Type(() => Number) @IsInt() @Min(0) reservationHoldHours?: number;
-  @ApiPropertyOptional({ minimum: 0 }) @IsOptional() @Type(() => Number) @IsInt() @Min(0) minDepositAmount?: number;
+  @ApiPropertyOptional({ minimum: 1, maximum: 168 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(168) reservationHoldHours?: number;
+  @ApiPropertyOptional({ minimum: 5, maximum: 1440 }) @IsOptional() @Type(() => Number) @IsInt() @Min(5) @Max(1440) checkoutHoldMinutes?: number;
+  @ApiPropertyOptional({ minimum: 1000 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1000) minDepositAmount?: number;
   @ApiPropertyOptional({ minimum: 0 }) @IsOptional() @Type(() => Number) @IsInt() @Min(0) avgGasPricePerLiter?: number;
 }
 export class StaffCreateDto {

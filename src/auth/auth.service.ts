@@ -1,4 +1,4 @@
-import { Inject, Injectable, NotFoundException, UnauthorizedException, BadRequestException, Logger } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, UnauthorizedException, BadRequestException, Logger, HttpException, HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseService } from '../common/supabase/supabase.service';
@@ -6,19 +6,51 @@ import { SUPABASE_AUTH_CLIENT_FACTORY } from '../common/supabase/supabase.token'
 import type { RequestPrincipal } from '../common/auth/auth.policy';
 import type { SignInDto, SignUpDto } from './auth.dto';
 
+function isRecoveryJwt(authorization?: string): boolean {
+  const token = authorization?.match(/^Bearer\s+([^\s]+)$/i)?.[1];
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      amr?: Array<{ method?: string }>;
+      type?: string;
+    };
+    if (Array.isArray(payload.amr) && payload.amr.some((entry) => entry?.method === 'recovery')) return true;
+    if (payload.type === 'recovery') return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private readonly rateBuckets = new Map<string, number[]>();
   constructor(
     private readonly supabase: SupabaseService,
     @Inject(SUPABASE_AUTH_CLIENT_FACTORY) private readonly createAuthClient: () => SupabaseClient,
     private readonly config?: ConfigService,
   ) {}
 
+  private enforceAuthRateLimit(bucketKey: string, limit: number, windowMs = 60_000): void {
+    const now = Date.now();
+    if (this.rateBuckets.size > 2000) this.rateBuckets.clear();
+    const recent = (this.rateBuckets.get(bucketKey) ?? []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= limit) {
+      throw new HttpException('Too many authentication attempts. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    recent.push(now);
+    this.rateBuckets.set(bucketKey, recent);
+  }
+
   async requestPasswordReset(email: string) {
+    const normalized = email.trim().toLowerCase();
+    this.enforceAuthRateLimit(`reset:${normalized}`, 5, 60_000);
     try {
       const redirectTo = `${this.config?.get<string>('WEB_ORIGIN') ?? this.config?.getOrThrow<string>('WEB_ORIGIN') ?? ''}/reset-password`;
-      await this.createAuthClient().auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo });
+      await this.createAuthClient().auth.resetPasswordForEmail(normalized, { redirectTo });
     } catch {
       // Keep the response uniform; provider details can reveal whether an account exists.
       this.logger.warn('Password recovery request could not be completed');
@@ -26,7 +58,10 @@ export class AuthService {
     return { accepted: true };
   }
 
-  async completePasswordReset(newPassword: string, principal: RequestPrincipal) {
+  async completePasswordReset(newPassword: string, principal: RequestPrincipal, authorization?: string) {
+    if (!isRecoveryJwt(authorization)) {
+      throw new UnauthorizedException('A valid password recovery session is required');
+    }
     if (newPassword.length < 8 || newPassword.length > 128) throw new BadRequestException('Password must be between 8 and 128 characters');
     const { error } = await this.supabase.client.auth.admin.updateUserById(principal.userId, { password: newPassword });
     if (error) throw new UnauthorizedException('Password recovery session is invalid or expired');
@@ -43,15 +78,19 @@ export class AuthService {
     return { updated: true };
   }
   async signUp(input: SignUpDto) {
+    const email = input.email.trim().toLowerCase();
+    this.enforceAuthRateLimit(`signup:${email}`, 5, 60_000);
     const { data, error } = await this.createAuthClient().auth.signUp({
-      email: input.email.trim().toLowerCase(), password: input.password,
+      email, password: input.password,
       options: { data: { full_name: input.fullName.trim(), phone: input.phone.trim(), role: 'CUSTOMER' } },
     });
     if (error) throw new BadRequestException(error.message);
     return { user: data.user ? { id: data.user.id, email: data.user.email, role: 'CUSTOMER' } : null, session: data.session, needsEmailConfirmation: !data.session };
   }
   async signIn(input: SignInDto) {
-    const { data, error } = await this.createAuthClient().auth.signInWithPassword({ email: input.email.trim().toLowerCase(), password: input.password });
+    const email = input.email.trim().toLowerCase();
+    this.enforceAuthRateLimit(`signin:${email}`, 10, 60_000);
+    const { data, error } = await this.createAuthClient().auth.signInWithPassword({ email, password: input.password });
     if (error || !data.session || !data.user) throw new UnauthorizedException('Email or password is incorrect');
     const { data: profile, error: profileError } = await this.supabase.client.from('user_profiles').select('role,full_name,phone,department').eq('id', data.user.id).is('deleted_at', null).maybeSingle();
     if (profileError) throw profileError;

@@ -46,7 +46,10 @@ export class StaffRepository {
 
   async productList(query?: string) {
     let request = this.supabase.client.from('product_models').select('id,slug,name,name_en,brand,category,category_en,base_price,specs,description,description_en,highlight_reason,highlight_reason_en,model_year,is_active,is_new_arrival,is_best_seller,rating,reviews_count,product_variants(id,color),product_images(id,source_url,storage_path,alt_text,sort_order)', { count: 'exact' }).is('deleted_at', null);
-    if (query) request = request.or(`name.ilike.%${query}%,name_en.ilike.%${query}%,slug.ilike.%${query}%`);
+    if (query) {
+      const term = query.trim().replace(/[%_,().]/g, '');
+      if (term) request = request.or(`name.ilike.%${term}%,name_en.ilike.%${term}%,slug.ilike.%${term}%`);
+    }
     const { data, error } = await request.order('name');
     if (error) throw error;
     return (data ?? []).map((product) => ({
@@ -134,9 +137,10 @@ export class StaffRepository {
   createApproval(actorId: string, input: Record<string, unknown>) { return this.mutate(actorId, 'create_approval', undefined, input); }
   decideApproval(actorId: string, id: string, input: Record<string, unknown>) { return this.mutate(actorId, 'decide_approval', id, input); }
 
-  async updateSettings(actorId: string, patch: { reservationHoldHours?: number; minDepositAmount?: number; avgGasPricePerLiter?: number }) {
+  async updateSettings(actorId: string, patch: { reservationHoldHours?: number; checkoutHoldMinutes?: number; minDepositAmount?: number; avgGasPricePerLiter?: number }) {
     const values: Record<string, number> = {};
     if (patch.reservationHoldHours !== undefined) values.seller_hold_hours = patch.reservationHoldHours;
+    if (patch.checkoutHoldMinutes !== undefined) values.checkout_hold_minutes = patch.checkoutHoldMinutes;
     if (patch.minDepositAmount !== undefined) values.min_deposit_amount = patch.minDepositAmount;
     if (patch.avgGasPricePerLiter !== undefined) values.avg_gas_price_per_liter = patch.avgGasPricePerLiter;
     await this.mutate(actorId, 'update_settings', undefined, values);
@@ -146,16 +150,22 @@ export class StaffRepository {
   async staffList() {
     const { data: profiles, error } = await this.supabase.client.from('user_profiles').select('id,role,full_name,phone,department,deleted_at').in('role', ['SELLER','ADMIN']).order('full_name');
     if (error) throw error;
-    const { data: users, error: usersError } = await this.supabase.client.auth.admin.listUsers({ page: 1, perPage: 1000 });
-    if (usersError) throw usersError;
-    const sellerIds = (profiles ?? []).filter((profile) => profile.role === 'SELLER').map((profile) => profile.id);
-    let leads: Array<{ id: string; owner_seller_id: string }> = [];
-    if (sellerIds.length) {
-      const { data, error: leadsError } = await this.supabase.client.from('leads').select('id,owner_seller_id').in('owner_seller_id', sellerIds);
-      if (leadsError) throw leadsError;
-      leads = data ?? [];
-    }
-    return (profiles ?? []).map((profile) => ({ ...profile, email: users.users.find((user) => user.id === profile.id)?.email ?? '', status: profile.deleted_at ? 'INACTIVE' : 'ACTIVE', assigned_lead_ids: (leads ?? []).filter((lead) => lead.owner_seller_id === profile.id).map((lead) => lead.id) }));
+    const rows = profiles ?? [];
+    const sellerIds = rows.filter((profile) => profile.role === 'SELLER').map((profile) => profile.id);
+    const [emailEntries, leads] = await Promise.all([
+      Promise.all(rows.map(async (profile) => {
+        const { data: authData } = await this.supabase.client.auth.admin.getUserById(profile.id);
+        return [profile.id, authData?.user?.email ?? ''] as const;
+      })),
+      sellerIds.length
+        ? this.supabase.client.from('leads').select('id,owner_seller_id').in('owner_seller_id', sellerIds).then(({ data, error: leadsError }) => {
+            if (leadsError) throw leadsError;
+            return data ?? [];
+          })
+        : Promise.resolve([] as Array<{ id: string; owner_seller_id: string }>),
+    ]);
+    const emailById = new Map<string, string>(emailEntries);
+    return rows.map((profile) => ({ ...profile, email: emailById.get(profile.id) ?? '', status: profile.deleted_at ? 'INACTIVE' : 'ACTIVE', assigned_lead_ids: leads.filter((lead) => lead.owner_seller_id === profile.id).map((lead) => lead.id) }));
   }
   async createStaff(actorId: string, input: { email: string; name: string; phone: string; department?: string }) {
     const { data, error } = await this.supabase.client.auth.admin.inviteUserByEmail(input.email.toLowerCase(), { data: { full_name: input.name, phone: input.phone } });
@@ -166,8 +176,11 @@ export class StaffRepository {
   }
   async updateStaff(actorId: string, id: string, patch: { name?: string; email?: string; phone?: string; department?: string }) {
     const { data: result, error } = await this.supabase.client.auth.admin.getUserById(id); if (error) throw error;
-    if (patch.email && result.user) { const { error: emailError } = await this.supabase.client.auth.admin.updateUserById(id, { email: patch.email.toLowerCase() }); if (emailError) throw emailError; }
     const updated = await this.mutate(actorId, 'update_staff', id, { fullName: patch.name, phone: patch.phone, department: patch.department });
+    if (patch.email && result.user && patch.email.toLowerCase() !== (result.user.email ?? '').toLowerCase()) {
+      const { error: emailError } = await this.supabase.client.auth.admin.updateUserById(id, { email: patch.email.toLowerCase() });
+      if (emailError) throw emailError;
+    }
     return { ...(updated as Record<string, unknown>), email: patch.email ?? result.user?.email ?? '' };
   }
   deactivateStaff(actorId: string, id: string, replacementSellerId: string) { return this.mutate(actorId, 'deactivate_staff', id, { replacementSellerId }); }
@@ -180,7 +193,10 @@ export class StaffRepository {
   }
   async customers(page: number, pageSize: number, queryText?: string) {
     let query = this.supabase.client.from('user_profiles').select('id,role,full_name,phone,created_at', { count: 'exact' }).eq('role','CUSTOMER').is('deleted_at', null);
-    if (queryText) query = query.or(`full_name.ilike.%${queryText}%,phone.ilike.%${queryText}%`);
+    if (queryText) {
+      const term = queryText.trim().replace(/[%_,().]/g, '');
+      if (term) query = query.or(`full_name.ilike.%${term}%,phone.ilike.%${term}%`);
+    }
     const from = (page - 1) * pageSize; const { data, error, count } = await query.order('created_at', { ascending: false }).range(from, from + pageSize - 1); if (error) throw error;
     return { data: data ?? [], page, pageSize, total: count ?? 0 };
   }

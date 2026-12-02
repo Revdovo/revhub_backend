@@ -858,6 +858,200 @@
           }
         }
       }
+    },
+    "/api/staff/holds/{holdId}/convert-to-order": {
+      "post": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Convert active showroom hold into DEPOSITED order",
+        "parameters": [
+          {
+            "name": "holdId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created or existing order"
+          }
+        }
+      }
+    },
+    "/api/payments/orders/{id}/session": {
+      "post": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Create or resume deposit payment session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Payment session URL and mode"
+          }
+        }
+      }
+    },
+    "/api/payments/webhook": {
+      "post": {
+        "summary": "Stripe HMAC-SHA256 webhook handler",
+        "responses": {
+          "200": {
+            "description": "Event processed"
+          }
+        }
+      }
+    },
+    "/api/customer/orders/{id}/refund-requests": {
+      "post": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Submit Stripe deposit refund request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Refund request created"
+          }
+        }
+      }
+    },
+    "/api/admin/refund-requests": {
+      "get": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List deposit refund requests (Admin)",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Page"
+          }
+        }
+      }
+    },
+    "/api/admin/refund-requests/{id}/decision": {
+      "patch": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Approve or reject deposit refund request (Admin)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated refund request"
+          }
+        }
+      }
+    },
+    "/api/chatbot/status": {
+      "get": {
+        "summary": "Public chatbot runtime availability status",
+        "responses": {
+          "200": {
+            "description": "Chatbot status"
+          }
+        }
+      }
+    },
+    "/api/chatbot/messages": {
+      "post": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Send message to AI advisor or active human handoff chat",
+        "responses": {
+          "201": {
+            "description": "Assistant reply and recommendations"
+          }
+        }
+      }
+    },
+    "/api/chatbot/test-ride-requests": {
+      "post": {
+        "summary": "Submit showroom test-ride callback request",
+        "responses": {
+          "201": {
+            "description": "Request recorded"
+          }
+        }
+      }
+    },
+    "/api/staff/chats": {
+      "get": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List escalated customer chats for Seller/Admin",
+        "responses": {
+          "200": {
+            "description": "Chat list"
+          }
+        }
+      }
+    },
+    "/api/notifications": {
+      "get": {
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List user notifications and unread count",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Page"
+          }
+        }
+      }
     }
   },
   "x-deferred-capabilities": [

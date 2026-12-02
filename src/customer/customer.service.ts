@@ -74,7 +74,7 @@ export class CustomerService {
   }
 
   async order(orderId: string, principal: RequestPrincipal) {
-    const { data, error } = await this.supabase.client.from('orders').select('id,buyer_id,order_code,status,total_amount,deposit_amount,checkout_snapshot,created_at,reviews(id),appointments(id,status,starts_at),order_items(id,vehicle_id,product_id,product_name_snapshot,variant_snapshot,quantity,base_price,tax_amount,fees_snapshot,total_amount,vehicle:individual_vehicles(vin,vehicle_holds(id,status,expires_at),product_variants(color,product_model_id,product_models(id,name,product_images(source_url,storage_path,sort_order)))),product:product_models(id,name,product_images(source_url,storage_path,sort_order))),order_status_history(id,old_status,new_status,reason,created_at)').eq('id', orderId).eq('buyer_id', principal.userId).is('deleted_at', null).maybeSingle();
+    const { data, error } = await this.supabase.client.from('orders').select('id,buyer_id,order_code,status,total_amount,deposit_amount,checkout_snapshot,created_at,reviews(id),appointments(id,status,starts_at),deposit_refund_requests(id,status,reason,failure_reason,created_at,reviewed_at),order_items(id,vehicle_id,product_id,product_name_snapshot,variant_snapshot,quantity,base_price,tax_amount,fees_snapshot,total_amount,vehicle:individual_vehicles(vin,vehicle_holds(id,status,expires_at),product_variants(color,product_model_id,product_models(id,name,product_images(source_url,storage_path,sort_order)))),product:product_models(id,name,product_images(source_url,storage_path,sort_order))),order_status_history(id,old_status,new_status,reason,created_at)').eq('id', orderId).eq('buyer_id', principal.userId).is('deleted_at', null).maybeSingle();
     if (error) throw error;
     if (!data) throw new NotFoundException('Order not found');
     return orderProductImageUrls(this.supabase, data as never);
@@ -84,31 +84,32 @@ export class CustomerService {
     const { data: model, error: modelError } = await this.supabase.client.from('product_models').select('id').eq('id', input.productModelId).eq('is_active', true).is('deleted_at', null).maybeSingle();
     if (modelError) throw modelError;
     if (!model) throw new NotFoundException('Product not found');
-    if (input.orderId) {
-      const { data: order, error: orderError } = await this.supabase.client.from('orders')
-        .select('id,status,order_items!inner(product_id)')
-        .eq('id', input.orderId).eq('buyer_id', principal.userId).is('deleted_at', null).maybeSingle();
-      if (orderError) throw orderError;
-      if (!order) throw new NotFoundException('Completed order not found');
-      if (order.status !== 'COMPLETED') throw new BadRequestException('A review can only be submitted for a completed order');
-      if (!(order.order_items ?? []).some((item: { product_id: string }) => item.product_id === input.productModelId)) {
-        throw new BadRequestException('The reviewed product is not part of this order');
-      }
-      const { data: existingReview, error: reviewError } = await this.supabase.client.from('reviews')
-        .select('id').eq('order_id', input.orderId).maybeSingle();
-      if (reviewError) throw reviewError;
-      if (existingReview) throw new ConflictException('This order already has a review');
+    if (!input.orderId) {
+      throw new BadRequestException('A completed order is required to submit a review');
     }
+    const { data: order, error: orderError } = await this.supabase.client.from('orders')
+      .select('id,status,order_items!inner(product_id)')
+      .eq('id', input.orderId).eq('buyer_id', principal.userId).is('deleted_at', null).maybeSingle();
+    if (orderError) throw orderError;
+    if (!order) throw new NotFoundException('Completed order not found');
+    if (order.status !== 'COMPLETED') throw new BadRequestException('A review can only be submitted for a completed order');
+    if (!(order.order_items ?? []).some((item: { product_id: string }) => item.product_id === input.productModelId)) {
+      throw new BadRequestException('The reviewed product is not part of this order');
+    }
+    const { data: existingReview, error: reviewError } = await this.supabase.client.from('reviews')
+      .select('id').eq('order_id', input.orderId).maybeSingle();
+    if (reviewError) throw reviewError;
+    if (existingReview) throw new ConflictException('This order already has a review');
     const { data, error } = await this.supabase.client.from('reviews').insert({
       product_model_id: input.productModelId,
       user_id: principal.userId,
-      order_id: input.orderId ?? null,
+      order_id: input.orderId,
       rating_fuel: input.ratingFuel ?? input.rating ?? 5,
       rating_comfort: input.ratingComfort ?? input.rating ?? 5,
       comment: input.comment?.trim() ?? '',
       language: input.language ?? 'vi',
     }).select('id,product_model_id,rating_fuel,rating_comfort,comment,language,created_at').single();
-    if (error?.code === '23505' && input.orderId) throw new ConflictException('This order already has a review');
+    if (error?.code === '23505') throw new ConflictException('This order already has a review');
     if (error) throw error;
     return data;
   }

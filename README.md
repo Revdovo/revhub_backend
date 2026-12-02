@@ -25,7 +25,7 @@ The SQL migrations under `supabase/migrations/` define the required schema and d
 - Admin: products, vehicle inventory, customers/orders, staff provisioning and handover/deactivation, settings, approval decisions and audit history.
 - Chatbot: public sessions and advice, with admin provider/model settings, quota controls, and catalog tools. The chatbot remains unavailable until its runtime database access and enablement are configured.
 
-All writes use authenticated API operations and server-side validation. Staff mutations use an atomic audited database function. Checkout requires an `Idempotency-Key`; it reserves authoritative inventory and assigns new orders to a seller when one is active. Payment is not collected, and no payment state is represented.
+All writes use authenticated API operations and server-side validation. Staff mutations use an atomic audited database function. Checkout requires an `Idempotency-Key`; it reserves authoritative inventory, creates a Stripe Sandbox (or local dev demo) deposit session, and assigns new orders to a seller when one is active. All vehicle handovers take place in person at the showroom (`deliveryMethod: 'STORE'`).
 
 ## Configuration and safety
 

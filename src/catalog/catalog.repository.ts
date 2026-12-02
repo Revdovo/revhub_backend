@@ -68,16 +68,15 @@ export class CatalogRepository {
     if (variantsError) throw variantsError;
     if (imagesError) throw imagesError;
     const variantIds = (variants ?? []).map((variant) => variant.id);
-    let availableInventory = 0;
     let heldInventory = 0;
     if (variantIds.length) {
-      const [{ count: available, error: stockError }, { count: held, error: holdError }] = await Promise.all([
-        this.supabase.client.from('individual_vehicles').select('id', { count: 'exact', head: true }).in('variant_id', variantIds).eq('status', 'AVAILABLE').is('deleted_at', null),
-        this.supabase.client.from('vehicle_holds').select('id,individual_vehicles!inner(variant_id)', { count: 'exact', head: true }).eq('status', 'ACTIVE').gt('expires_at', new Date().toISOString()).in('individual_vehicles.variant_id', variantIds),
-      ]);
-      if (stockError) throw stockError;
+      const { count: held, error: holdError } = await this.supabase.client
+        .from('vehicle_holds')
+        .select('id,individual_vehicles!inner(variant_id)', { count: 'exact', head: true })
+        .eq('status', 'ACTIVE')
+        .gt('expires_at', new Date().toISOString())
+        .in('individual_vehicles.variant_id', variantIds);
       if (holdError) throw holdError;
-      availableInventory = available ?? 0;
       heldInventory = held ?? 0;
     }
     const sellableVariants = (variants ?? []).map((variant: any) => ({
@@ -96,8 +95,24 @@ export class CatalogRepository {
   }
 
   async reviews(modelId: string) {
-    const { data, error } = await this.supabase.client.from('reviews').select('id,rating_fuel,rating_comfort,comment,language,created_at').eq('product_model_id', modelId).order('created_at', { ascending: false }).limit(100);
+    const { data, error } = await this.supabase.client
+      .from('reviews')
+      .select('id,rating_fuel,rating_comfort,comment,language,created_at,user:user_profiles(full_name)')
+      .eq('product_model_id', modelId)
+      .order('created_at', { ascending: false })
+      .limit(100);
     if (error) throw error;
-    return data ?? [];
+    return (data ?? []).map((row: any) => {
+      const profile = Array.isArray(row.user) ? row.user[0] : row.user;
+      return {
+        id: row.id,
+        rating_fuel: row.rating_fuel,
+        rating_comfort: row.rating_comfort,
+        comment: row.comment,
+        language: row.language,
+        created_at: row.created_at,
+        user_name: profile?.full_name ?? 'Khách hàng RevHub',
+      };
+    });
   }
 }
