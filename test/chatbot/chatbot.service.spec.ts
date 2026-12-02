@@ -287,5 +287,19 @@ describe('ChatbotService', () => {
       expect(res.signals.spam).toBe(true);
       expect(res.parsed.message).toContain('RevHub nhận thấy tin nhắn lặp lại');
     });
+
+    it('does not flag a normal message as spam when stored history already includes the persisted current turn', async () => {
+      const msg = 'Tư vấn xe tay ga dưới 40 triệu cho người cao 1m60';
+      ((service as any).conversations.internalConversation as jest.Mock).mockResolvedValueOnce({
+        status: 'AI_ACTIVE',
+        messageCount: 1,
+        state: 'GREETING',
+        slots: {},
+        history: [{ role: 'user', content: msg }],
+      });
+      const res = await service.reply(sessionId, msg, ip, 'customer-a');
+      expect(res.status).not.toBe('SPAM');
+      expect(res.signals.spam).not.toBe(true);
+    });
   });
 });

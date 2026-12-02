@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Put, Query, ConflictException, BadRequestException, HttpException, HttpStatus } from '@nestjs/common';
+import { Body, Controller, Get, Put, Query, ConflictException, BadRequestException, HttpException, HttpStatus, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { CurrentUser } from '../common/auth/current-user.decorator';
@@ -10,6 +10,7 @@ import { LlmQuotaService } from './llm-quota.service';
 import { inspectChatbotReaderToken } from './chatbot-reader-token';
 
 import { ChatbotThinkingService } from './chatbot-thinking.service';
+import { ChatbotService } from './chatbot.service';
 
 class UpdateSettingsDto {
   @IsInt() @Min(1) version!: number;
@@ -37,6 +38,7 @@ export class ChatbotAdminController {
     private readonly google: GoogleGeminiProvider,
     private readonly openrouter: OpenAICompatibleProvider,
     private readonly thinkingService: ChatbotThinkingService,
+    @Optional() private readonly chatbotService?: ChatbotService,
   ) {}
   @Get() async getSettings() {
     const { data, error } = await this.db.client.from('chatbot_settings').select('singleton,enabled,provider,model_id,temperature,max_output_tokens,fallback_provider,fallback_model_id,updated_by,updated_at,version,thinking_model_id').eq('singleton', true).single();
@@ -108,6 +110,7 @@ export class ChatbotAdminController {
     const { data, error } = rpcRes;
     if (error?.code === '40001') throw new ConflictException('Settings version conflict');
     if (error) throw new HttpException({ code: 'CHATBOT_SETTINGS_WRITE_FAILED' }, HttpStatus.SERVICE_UNAVAILABLE);
+    this.chatbotService?.clearRuntimeCache();
 
     const thinkingConfig = this.thinkingService.getThinkingConfig();
     return {

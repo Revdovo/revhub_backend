@@ -386,6 +386,16 @@ export class ChatbotService {
     const message = rawMessage.normalize('NFKC').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, ' ').trim();
     if (!message) throw new BadRequestException('Invalid message');
 
+    // Controller persists the current user turn before calling reply(); exclude it from prior history
+    // so anti-spam does not compare the current message against itself.
+    const lastHistory = session.history.at(-1);
+    const normalizedLastHistory = lastHistory?.role === 'user'
+      ? lastHistory.content.normalize('NFKC').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, ' ').trim()
+      : '';
+    if (lastHistory?.role === 'user' && normalizedLastHistory === message) {
+      session.history.pop();
+    }
+
     // Anti-Spam Check: identical repeat or flood
     if (this.isSpam(session, message)) {
       const spamPayload: ChatbotXmlPayload = {
@@ -474,8 +484,6 @@ export class ChatbotService {
     // Auto-extract slots from current message (height, budget, category, trunk, ABS)
     const autoExtracted = extractSlotsFromText(message);
     Object.assign(session.slots, autoExtracted);
-    const lastHistory = session.history.at(-1);
-    if (lastHistory?.role === 'user' && lastHistory.content === message) session.history.pop();
 
     // =========================================================================
     // BƯỚC 1: MODEL THINKING (Phân tích intent, chống bypass/inject & chọn Tool)
@@ -994,6 +1002,10 @@ CÂU HỎI CỦA KHÁCH: "${userMessage}"`;
       quickReplies: ['So sánh các mẫu trên', 'Xem chi tiết xe', 'Gặp chuyên viên tư vấn'],
       handoff: { required: false },
     };
+  }
+
+  clearRuntimeCache() {
+    this.runtimeCache = undefined;
   }
 
   private async getRuntime() {
