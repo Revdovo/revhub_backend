@@ -56,12 +56,20 @@ export class OrdersService {
     const color = String(variant?.color ?? '').trim();
     const hasImage = (model.product_images ?? []).some((image: { source_url?: string | null; storage_path?: string | null }) => Boolean(image.source_url || image.storage_path));
     if (!hasImage || !color || /^(unknown|n\/?a|none|tbd|màu khác|không rõ|chưa xác định)$/i.test(color) || !isSellableByPhysicalSpecs(model.specs, model.category)) throw new NotFoundException('Product variant is not available for checkout');
-    if (checkout.deliveryMethod === 'HOME' && !checkout.deliveryAddress?.trim()) throw new BadRequestException('Delivery address is required');
     const basePrice = Number(model.base_price);
-    const majorCity = (checkout.province ?? '').includes('Hồ Chí Minh') || (checkout.province ?? '').includes('Hà Nội');
+    const normalizedProvince = (checkout.province ?? '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'd')
+      .toLowerCase();
+    const majorCity = normalizedProvince.includes('ho chi minh')
+      || normalizedProvince.includes('hcm')
+      || normalizedProvince.includes('ha noi')
+      || normalizedProvince === 'hn';
     const registration = Math.round(basePrice * (majorCity ? 0.05 : 0.02));
     const licensePlate = majorCity ? (basePrice > 40_000_000 ? 2_000_000 : basePrice >= 15_000_000 ? 1_000_000 : 500_000) : 500_000;
-    const fees = { registration, licensePlate, insurance: 66_000, service: checkout.paperworkPackage === 'FULL' ? 1_500_000 : 0, delivery: checkout.deliveryMethod === 'HOME' ? 300_000 : 0 };
+    const fees = { registration, licensePlate, insurance: 66_000, service: checkout.paperworkPackage === 'FULL' ? 1_500_000 : 0, delivery: 0 };
     if (deposit > basePrice + Object.values(fees).reduce((sum, fee) => sum + fee, 0)) throw new BadRequestException('Configured deposit exceeds the order total');
     const { data, error } = await this.supabase.client.rpc('create_order', {
       p_buyer_id: user.userId,

@@ -7,6 +7,6 @@ export class CheckoutDto {
   @ApiProperty({ maxLength: 20 }) @IsString() @MaxLength(20) identityNumber!: string;
   @ApiProperty({ maxLength: 120 }) @IsString() @MaxLength(120) province!: string;
   @ApiPropertyOptional({ maxLength: 300 }) @IsOptional() @IsString() @MaxLength(300) deliveryAddress?: string;
-  @ApiProperty({ enum: ['STORE', 'HOME'] }) @IsIn(['STORE', 'HOME']) deliveryMethod!: 'STORE' | 'HOME';
+  @ApiProperty({ enum: ['STORE'], default: 'STORE' }) @IsIn(['STORE']) deliveryMethod!: 'STORE';
   @ApiProperty({ enum: ['SELF', 'FULL'] }) @IsIn(['SELF', 'FULL']) paperworkPackage!: 'SELF' | 'FULL';
 }

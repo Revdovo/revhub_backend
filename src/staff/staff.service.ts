@@ -90,14 +90,17 @@ export class StaffService {
     if (!uploads.length) throw new BadRequestException('files: Select at least one image.');
     return this.repository.uploadProductImages(id, uploads);
   }
-  createVehicle(user: RequestPrincipal, input: { vin: string; variantId: string }) { return this.repository.createVehicle(user.userId, input); }
-  updateVehicle(user: RequestPrincipal, id: string, patch: Record<string, unknown>) { return this.repository.updateVehicle(user.userId, id, patch); }
+  createVehicle(user: RequestPrincipal, input: { vin: string; variantId: string }) { return this.repository.createVehicle(user.userId, { ...input, vin: input.vin.trim().toUpperCase() }); }
+  updateVehicle(user: RequestPrincipal, id: string, patch: Record<string, unknown>) {
+    const normalized = typeof patch.vin === 'string' ? { ...patch, vin: patch.vin.trim().toUpperCase() } : patch;
+    return this.repository.updateVehicle(user.userId, id, normalized);
+  }
   deactivateVehicle(user: RequestPrincipal, id: string) { return this.repository.deactivateVehicle(user.userId, id); }
   recordTaskOutcome(user: RequestPrincipal, id: string, input: Record<string, unknown>) { return this.repository.recordTaskOutcome(user.userId, id, input); }
   reassignLead(user: RequestPrincipal, id: string, ownerSellerId: string) { return this.repository.reassignLead(user.userId, id, ownerSellerId); }
   createApproval(user: RequestPrincipal, input: Record<string, unknown>) { return this.repository.createApproval(user.userId, input); }
   decideApproval(user: RequestPrincipal, id: string, input: Record<string, unknown>) { return this.repository.decideApproval(user.userId, id, input); }
-  updateSettings(user: RequestPrincipal, patch: { reservationHoldHours?: number; minDepositAmount?: number; avgGasPricePerLiter?: number }) { return this.repository.updateSettings(user.userId, patch); }
+  updateSettings(user: RequestPrincipal, patch: { reservationHoldHours?: number; checkoutHoldMinutes?: number; minDepositAmount?: number; avgGasPricePerLiter?: number }) { return this.repository.updateSettings(user.userId, patch); }
   staffList() { return this.repository.staffList(); }
   createStaff(user: RequestPrincipal, input: { email: string; name: string; phone: string; department?: string }) { return this.repository.createStaff(user.userId, input); }
   updateStaff(user: RequestPrincipal, id: string, patch: { name?: string; email?: string; phone?: string; department?: string }) { return this.repository.updateStaff(user.userId, id, patch); }

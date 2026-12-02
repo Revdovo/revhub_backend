@@ -38,3 +38,9 @@ export class HoldListQueryDto {
   @ApiPropertyOptional({ minimum: 1, maximum: 10000, default: 1 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(10000) page = 1;
   @ApiPropertyOptional({ minimum: 1, maximum: 100, default: 20 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20;
 }
+
+export class ConvertHoldToOrderDto {
+  @ApiPropertyOptional({ maxLength: 120, default: 'TP. Hồ Chí Minh' }) @IsOptional() @IsString() @MaxLength(120) province?: string;
+  @ApiPropertyOptional({ enum: ['SELF', 'FULL'], default: 'SELF' }) @IsOptional() @IsIn(['SELF', 'FULL']) paperworkPackage?: 'SELF' | 'FULL';
+  @ApiPropertyOptional({ maxLength: 20 }) @IsOptional() @IsString() @MaxLength(20) identityNumber?: string;
+}
