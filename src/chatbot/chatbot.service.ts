@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, BadRequestException, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseService } from '../common/supabase/supabase.service';
@@ -6,11 +6,11 @@ import { configuredProvider, normalizeProviderError, MockProvider, GoogleGeminiP
 import { LlmQuotaService } from './llm-quota.service';
 import { inspectChatbotReaderToken, type ChatbotReaderTokenIssue } from './chatbot-reader-token';
 import { ChatbotToolsService } from './chatbot-tools.service';
-import { ChatbotThinkingService, extractSlotsFromText, type ThinkingResult } from './chatbot-thinking.service';
+import { ChatbotThinkingService, detectRiderSwitch, extractSlotsFromText, type ThinkingResult } from './chatbot-thinking.service';
 import { rankVehicleFits, type VehicleFitAssessment, type RiderUseCase } from './ergonomic-fit';
 import { ChatbotConversationsService } from './chatbot-conversations.service';
 
-export type ChatState = 'GREETING' | 'NEEDS_DISCOVERY' | 'RECOMMENDING' | 'COMPARING' | 'HANDOFF' | 'OUT_OF_SCOPE';
+export type ChatState = 'GREETING' | 'NEEDS_DISCOVERY' | 'CONSULTING' | 'RECOMMENDING' | 'COMPARING' | 'HANDOFF' | 'OUT_OF_SCOPE';
 export type ChatStatus = 'NORMAL' | 'HANDOFF' | 'OUT_OF_SCOPE' | 'SPAM';
 
 export interface ChatRecommendation {
@@ -107,6 +107,98 @@ function unescapeXml(safe: string): string {
     .replace(/&amp;/g, '&');
 }
 
+export function sanitizeCustomerReplyText(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = raw
+    // Strip reasoning & metadata XML blocks (closed or truncated)
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '')
+    .replace(/<thinking>[\s\S]*?(?:<\/thinking>|$)/gi, '')
+    .replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, '')
+    .replace(/<state>[\s\S]*?<\/state>/gi, '')
+    .replace(/<status>[\s\S]*?<\/status>/gi, '')
+    .replace(/<recommendations>[\s\S]*?(?:<\/recommendations>|$)/gi, '')
+    .replace(/<quickReplies>[\s\S]*?(?:<\/quickReplies>|$)/gi, '')
+    .replace(/<handoff>[\s\S]*?(?:<\/handoff>|$)/gi, '')
+    .replace(/<extractedSlots>[\s\S]*?(?:<\/extractedSlots>|$)/gi, '')
+    .replace(/<toolParameters>[\s\S]*?(?:<\/toolParameters>|$)/gi, '')
+    .replace(/```(?:xml|html|json)?/gi, '');
+
+  // If <message> tag exists (even if truncated without </message>), extract its inner text
+  const msgMatch = /<message[^>]*>([\s\S]*?)(?:<\/message>|$)/i.exec(text);
+  if (msgMatch && msgMatch[1].trim()) {
+    text = msgMatch[1];
+  }
+
+  // Remove any residual XML/HTML tags (<response>, </message>, <reply>, <bike_card ...>, etc.)
+  text = unescapeXml(text)
+    .replace(/<\/?[a-zA-Z_][a-zA-Z0-9_:-]*(?:\s[^<>]*)?\/?>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return text;
+}
+
+const RIDER_PROFILE_KEYS = [
+  'userHeightCm',
+  'inseamCm',
+  'weightKg',
+  'footwearPreference',
+  'useCase',
+  'purpose',
+  'categoryPreference',
+  'brandPreference',
+  'budgetMaxVnd',
+  'trunkPreference',
+  'absPreference',
+  'featurePreference',
+] as const;
+
+function snapshotRiderProfile(slots: Record<string, any>): Record<string, any> {
+  const snap: Record<string, any> = {};
+  for (const key of RIDER_PROFILE_KEYS) {
+    if (slots[key] !== undefined) snap[key] = slots[key];
+  }
+  return snap;
+}
+
+function applyRiderProfileSwitch(
+  slots: Record<string, any>,
+  riderChange: 'SELF' | 'OTHER' | 'KEEP',
+  riderLabel?: string,
+): void {
+  if (riderChange === 'KEEP') return;
+  const profiles: Record<string, Record<string, any>> =
+    slots.riderProfiles && typeof slots.riderProfiles === 'object' && !Array.isArray(slots.riderProfiles)
+      ? { ...slots.riderProfiles }
+      : {};
+  const currentKey = slots.activeRider === 'other' ? 'other' : 'self';
+  profiles[currentKey] = {
+    ...snapshotRiderProfile(slots),
+    riderLabel: slots.riderLabel || (currentKey === 'self' ? 'bản thân' : 'người thân/bạn'),
+  };
+
+  const targetKey = riderChange === 'SELF' ? 'self' : 'other';
+  const nextLabel = riderLabel || (targetKey === 'self' ? 'bản thân' : 'người thân/bạn');
+  const isDifferentOther = targetKey === 'other' && (currentKey !== 'other' || (slots.riderLabel && slots.riderLabel !== nextLabel));
+
+  // Clear active rider slots before loading target profile
+  for (const key of RIDER_PROFILE_KEYS) delete slots[key];
+
+  if (targetKey === 'self' && profiles.self) {
+    for (const key of RIDER_PROFILE_KEYS) {
+      if (profiles.self[key] !== undefined) slots[key] = profiles.self[key];
+    }
+  } else if (targetKey === 'other' && !isDifferentOther && profiles.other) {
+    for (const key of RIDER_PROFILE_KEYS) {
+      if (profiles.other[key] !== undefined) slots[key] = profiles.other[key];
+    }
+  }
+
+  slots.activeRider = targetKey;
+  slots.riderLabel = nextLabel;
+  slots.riderProfiles = profiles;
+}
+
 export function formatXmlResponse(data: ChatbotXmlPayload): string {
   const recsXml = (data.recommendations || []).map((r) => `    <item>
       <id>${escapeXml(r.productModelId)}</id>
@@ -157,7 +249,7 @@ export function parseXmlResponse(xml: string): ChatbotXmlPayload | null {
   };
 
   const rawState = extractTag('state', clean).toUpperCase();
-  const validStates: ChatState[] = ['GREETING', 'NEEDS_DISCOVERY', 'RECOMMENDING', 'COMPARING', 'HANDOFF', 'OUT_OF_SCOPE'];
+  const validStates: ChatState[] = ['GREETING', 'NEEDS_DISCOVERY', 'CONSULTING', 'RECOMMENDING', 'COMPARING', 'HANDOFF', 'OUT_OF_SCOPE'];
   const state: ChatState = validStates.includes(rawState as ChatState) ? (rawState as ChatState) : 'RECOMMENDING';
 
   const rawStatus = extractTag('status', clean).toUpperCase();
@@ -183,6 +275,8 @@ export function parseXmlResponse(xml: string): ChatbotXmlPayload | null {
     }
   }
 
+  if (!message) return null;
+  message = sanitizeCustomerReplyText(message);
   if (!message) return null;
 
   const recommendations: ChatRecommendation[] = [];
@@ -250,6 +344,7 @@ export function parseXmlResponse(xml: string): ChatbotXmlPayload | null {
 
 @Injectable()
 export class ChatbotService {
+  private readonly logger = new Logger(ChatbotService.name);
   private readonly catalog: SupabaseClient;
   private readonly settingsReader: SupabaseClient;
   private runtimeCache?: { until: number; value: any };
@@ -422,8 +517,11 @@ export class ChatbotService {
     }
     session.lastMessage = message;
 
-    // Check greeting
-    if (this.isGreeting(message) && Object.keys(session.slots).length === 0) {
+    const activeProviderName = runtime?.provider ?? this.config.get<string>('LLM_PROVIDER') ?? 'mock';
+    const hasRealLlm = activeProviderName !== 'mock' && Boolean(configuredProvider(activeProviderName, this.providers, this.config));
+
+    // Check greeting (only short-circuit when running offline mock; real LLM greets naturally)
+    if (!hasRealLlm && this.isGreeting(message) && Object.keys(session.slots).length === 0) {
       session.state = 'GREETING';
       const greetingPayload: ChatbotXmlPayload = {
         state: 'GREETING',
@@ -481,7 +579,9 @@ export class ChatbotService {
     // Merge slots passed from client request
     // Required advisor slots are only accepted from explicit customer text, never caller-supplied JSON.
 
-    // Auto-extract slots from current message (height, budget, category, trunk, ABS)
+    // Auto-extract rider switch & slots from current message
+    const preSwitch = detectRiderSwitch(message);
+    applyRiderProfileSwitch(session.slots, preSwitch.riderChange, preSwitch.riderLabel);
     const autoExtracted = extractSlotsFromText(message);
     Object.assign(session.slots, autoExtracted);
 
@@ -495,6 +595,11 @@ export class ChatbotService {
       runtime?.thinking_model_id,
       runtime?.thinking_provider,
     );
+
+    if (thinkingResult.riderChange && thinkingResult.riderChange !== 'KEEP' && preSwitch.riderChange === 'KEEP') {
+      applyRiderProfileSwitch(session.slots, thinkingResult.riderChange, thinkingResult.riderLabel);
+      Object.assign(session.slots, autoExtracted);
+    }
 
     if (thinkingResult.extractedSlots) {
       const gatedKeys = new Set(['userHeightCm', 'useCase', 'budgetMaxVnd', 'featurePreference', 'trunkPreference', 'absPreference']);
@@ -529,8 +634,10 @@ export class ChatbotService {
 
     const missingSlots = missingAdvisorSlots(session.slots);
     const isHandoff = thinkingResult.selectedTool === 'request_human_handoff' || thinkingResult.intent === 'REQUEST_HUMAN_HANDOFF';
+    const isConsulting = thinkingResult.suggestedState === 'CONSULTING' || thinkingResult.intent === 'CONSULTING';
+    const isGreetingTurn = thinkingResult.suggestedState === 'GREETING' || thinkingResult.intent === 'GREETING';
     const hasToolExecution = thinkingResult.selectedTool !== 'none';
-    if (missingSlots.length >= 3 && !isHandoff && !hasToolExecution) {
+    if (!hasRealLlm && !isConsulting && !isGreetingTurn && missingSlots.length >= 3 && !isHandoff && !hasToolExecution) {
       session.state = 'NEEDS_DISCOVERY';
       const labels: Record<string, string> = {
         height: 'chiều cao của bạn khoảng bao nhiêu cm',
@@ -538,10 +645,8 @@ export class ChatbotService {
         budget: 'ngân sách tối đa bạn dự định là bao nhiêu',
         features: 'bạn ưu tiên tiện ích nào như cốp rộng hoặc phanh ABS, hay không có ưu tiên cụ thể',
       };
-      const questions = missingSlots.map((slot) => labels[slot]);
-      const question = questions.length === 1
-        ? `Để tư vấn sát nhu cầu, ${questions[0]} nhé?`
-        : `Để tư vấn sát nhu cầu, bạn cho mình biết ${questions.join('; ')} nhé?`;
+      const questions = missingSlots.slice(0, 2).map((slot) => labels[slot]);
+      const question = `Để mình tư vấn sát nhu cầu hơn, bạn chia sẻ giúp mình ${questions.join(' và ')} nhé?`;
       const quickReplies = missingSlots.includes('height')
         ? ['Cao dưới 1m60', 'Cao 1m60 - 1m70', 'Cao trên 1m70']
         : missingSlots.includes('useCase')
@@ -564,14 +669,8 @@ export class ChatbotService {
 
     const supportedTools = ['search_vehicles', 'compare_vehicles', 'get_vehicle_detail', 'get_budget_range_overview', 'request_human_handoff', 'none'];
     if (!isHandoff && !supportedTools.includes(thinkingResult.selectedTool)) thinkingResult.selectedTool = 'none';
-    if (!isHandoff && thinkingResult.selectedTool === 'none') {
-      thinkingResult.selectedTool = 'search_vehicles';
-      thinkingResult.toolParameters = {
-        budgetMaxVnd: session.slots.budgetMaxVnd,
-        category: session.slots.categoryPreference || 'ALL',
-        brand: session.slots.brandPreference,
-      };
-    }
+    // Do NOT force search_vehicles when the thinking stage deliberately chose 'none'
+    // (e.g., general consulting, Q&A, greeting, or conversational follow-up).
 
     // =========================================================================
     // BƯỚC 2: THỰC THI TOOL ĐƯỢC MODEL THINKING CHỈ ĐỊNH
@@ -579,7 +678,7 @@ export class ChatbotService {
     let toolExecution = {
       toolName: thinkingResult.selectedTool,
       result: null as any,
-      summary: 'Không yêu cầu tra cứu công cụ.',
+      summary: 'Không cần tra cứu danh mục xe cho câu hỏi này.',
     };
 
     if (thinkingResult.selectedTool && thinkingResult.selectedTool !== 'none') {
@@ -599,15 +698,17 @@ export class ChatbotService {
       delete session.slots.categoryPreference; // Clear single-category restriction!
     }
 
-    // Xác định State Machine
+    // Xác định State Machine linh hoạt theo ý định thực tế
     if (thinkingResult.selectedTool === 'request_human_handoff' || thinkingResult.intent === 'REQUEST_HUMAN_HANDOFF') {
       session.state = 'HANDOFF';
     } else if (thinkingResult.selectedTool === 'compare_vehicles' || thinkingResult.intent === 'COMPARE_VEHICLES') {
       session.state = 'COMPARING';
     } else if (thinkingResult.intent === 'OFF_SCOPE') {
       session.state = 'OUT_OF_SCOPE';
-    } else if (thinkingResult.suggestedState === 'GREETING') {
+    } else if (isGreetingTurn) {
       session.state = 'GREETING';
+    } else if (isConsulting || thinkingResult.selectedTool === 'none' || thinkingResult.selectedTool === 'get_vehicle_detail') {
+      session.state = 'CONSULTING';
     } else {
       const isOtherVehicles = /xe khác|dòng xe khác|lựa chọn khác|gợi ý khác/i.test(message);
       if (!session.slots.userHeightCm && !isOtherVehicles) {
@@ -674,8 +775,9 @@ export class ChatbotService {
       xmlResult = formatXmlResponse(parsedPayload);
     }
 
-    // Ensure recommendations reflect catalog data and a deterministic ergonomic assessment.
-    if (Array.isArray(toolExecution.result) && toolExecution.result.length > 0) {
+    // Only attach vehicle cards when a catalog search/compare tool was intentionally run.
+    const shouldAttachCards = ['search_vehicles', 'compare_vehicles'].includes(toolExecution.toolName);
+    if (shouldAttachCards && Array.isArray(toolExecution.result) && toolExecution.result.length > 0) {
       const useCase: RiderUseCase = session.slots.useCase === 'CITY' || session.slots.useCase === 'LONG_RIDE' ? session.slots.useCase : 'MIXED';
       const ranked = rankVehicleFits({
         userHeightCm: typeof session.slots.userHeightCm === 'number' ? session.slots.userHeightCm : undefined,
@@ -693,10 +795,10 @@ export class ChatbotService {
           slug: v.slug,
           name: v.name,
           price: v.price,
-          fitTier: 'UNKNOWN',
+          fitTier: fitAssessment.fitTier,
           fitAssessment,
           reasonCodes: fitAssessment.reasonCodes,
-          reason: 'Danh sách theo bộ lọc xe; chưa đủ số đo xe và cơ thể đã xác minh để xếp hạng độ vừa vặn công thái học.',
+          reason: fitAssessment.summary,
           highlight: v.highlight,
         };
       });
@@ -752,13 +854,15 @@ export class ChatbotService {
   }
 
   private isSpam(session: Session, message: string): boolean {
-    const previousUserMessage = [...session.history].reverse().find((turn) => turn.role === 'user')?.content;
-    if (previousUserMessage && previousUserMessage.toLowerCase() === message.toLowerCase()) {
-      session.repeatCount = (session.repeatCount || 1) + 1;
-      if (session.repeatCount >= 2) return true;
-    } else {
-      session.repeatCount = 1;
+    const lower = message.toLowerCase();
+    let consecutiveRepeats = 0;
+    for (let i = session.history.length - 1; i >= 0; i--) {
+      const turn = session.history[i];
+      if (turn.role !== 'user') continue;
+      if (turn.content.trim().toLowerCase() === lower) consecutiveRepeats++;
+      else break;
     }
+    if (consecutiveRepeats >= 3) return true;
     if (/(.)\1{6,}/.test(message)) return true;
     if (/^[bcdfghjklmnpqrstvwxyz0-9]{12,}$/i.test(message)) return true;
     return false;
@@ -781,77 +885,71 @@ export class ChatbotService {
     toolExecution: { toolName: string; result: any; summary: string },
     runtime: any,
   ): Promise<{ xml: string; payload: ChatbotXmlPayload } | null> {
-    if (!this.quota.canCall(provider.name)) return null;
-    if (!this.quota.consume()) return null;
+    if (!this.quota.canCall(provider.name)) {
+      this.logger.warn(`Skipping LLM call (${provider.name}/${modelId}): circuit breaker open`);
+      return null;
+    }
+    if (!this.quota.consume()) {
+      this.logger.warn(`Skipping LLM call (${provider.name}/${modelId}): daily quota reached`);
+      return null;
+    }
 
     try {
       const formattedHistory = session.history.length > 0
         ? session.history.map((h, i) => `${h.role === 'user' ? 'Khách' : 'Trợ lý RevHub'}: ${h.content}`).join('\n')
         : 'Phiên trò chuyện mới bắt đầu.';
 
-      const heightDisplay = session.slots.userHeightCm ? `${session.slots.userHeightCm} cm` : 'CHƯA CÓ THÔNG TIN CHIỀU CAO';
+      const heightDisplay = session.slots.userHeightCm ? `${session.slots.userHeightCm} cm` : 'Chưa rõ';
       const budgetDisplay = session.slots.budgetMaxVnd ? `${Number(session.slots.budgetMaxVnd).toLocaleString('vi-VN')} đ` : 'Chưa rõ';
+      const riderLabel = session.slots.riderLabel || 'bản thân';
 
-      const prompt = `Bạn là Model Chính (Tạo nội dung chat tư vấn mua xe) của RevHub Việt Nam.
+      const prompt = `Bạn là nhân viên tư vấn xe máy giàu kinh nghiệm, thân thiện và chân thành tại showroom RevHub Việt Nam.
+Hãy trò chuyện tự nhiên như người thật (xưng "mình" và "bạn"), trả lời thẳng vào điều khách đang quan tâm, ngắn gọn, dễ hiểu, KHÔNG lặp lại câu khuôn mẫu và KHÔNG tự ý ép gợi ý danh sách xe khi khách không yêu cầu.
 
-QUY TẮC STATE MACHINE BẮT BUỘC TUÂN THỦ:
-- TRẠNG THÁI HIỆN TẠI: <state>${session.state}</state>
+NGỮ CẢNH HỘI THOẠI HIỆN TẠI (<state>${session.state}</state>):
 ${session.state === 'GREETING' ? `
-* BẠN ĐANG Ở TRẠNG THÁI GREETING:
-  - Chào đón khách hàng niềm nở, giới thiệu RevHub là nền tảng mua sắm xe máy thông minh.
-  - Mở đầu bằng cách hỏi khách về nhu cầu xe mong muốn (xe tay ga, xe số hay xe điện) hoặc khoảng ngân sách dự kiến.
+* Khách đang chào hỏi: Chào đón nồng hậu, giới thiệu ngắn gọn bạn là tư vấn viên RevHub và hỏi xem khách đang quan tâm hay băn khoăn điều gì về xe máy.
+` : session.state === 'CONSULTING' ? `
+* Khách đang hỏi kiến thức, kinh nghiệm sử dụng, hoặc trò chuyện tiếp nối:
+  - Giải đáp trực tiếp, rõ ràng, thực tế như một người am hiểu xe máy.
+  - KHÔNG tự ý liệt kê hay chào bán danh sách xe nếu khách không hỏi gợi ý xe.
+  - Chỉ hỏi thêm 1 câu gợi mở nhẹ nhàng nếu thật sự hữu ích cho cuộc trò chuyện.
 ` : session.state === 'NEEDS_DISCOVERY' ? `
-* BẠN ĐANG Ở TRẠNG THÁI NEEDS_DISCOVERY (Thu thập & làm rõ nhu cầu):
-  - Khách hàng đang tìm xe nhưng CHƯA CUNG CẤP CHIỀU CAO NGƯỜI LÁI (${heightDisplay}).
-  - BẮT BUỘC: Bạn PHẢI HỎI CHIỀU CAO của khách để kiểm tra độ an toàn khi chống chân và tư thế lái.
-  - Tuyệt đối KHÔNG ĐƯỢC TỰ BỊA ĐẶT hay tự phán xe nào là "chạm chân vững" hay "nhón chân" khi khách chưa cung cấp chiều cao!
-  - Hỏi thêm về nhu cầu tiện ích: có cần cốp xe rộng để đồ/mũ bảo hiểm không, có cần phanh ABS chống trượt không.
-  - Gợi ý quick replies: "Cao dưới 1m60", "Cao 1m60 - 1m70", "Cần cốp rộng", "Cần phanh ABS".
+* Khách muốn tìm xe nhưng chưa chia sẻ đủ nhu cầu (${heightDisplay}, ngân sách ${budgetDisplay}):
+  - Nếu khách có đặt câu hỏi, hãy giải đáp ngắn gọn trước.
+  - Hỏi tự nhiên tối đa 1–2 thông tin còn thiếu quan trọng nhất (như chiều cao hoặc tầm ngân sách) để tư vấn chuẩn hơn.
+  - KHÔNG bịa đặt hay kết luận chống chân khi chưa có số đo xác minh.
 ` : session.state === 'RECOMMENDING' ? `
-* BẠN ĐANG Ở TRẠNG THÁI RECOMMENDING (Đề xuất xe):
-  - Khách hàng đã cung cấp thông tin (Chiều cao: ${heightDisplay}, Ngân sách: ${budgetDisplay}).
-  - Đề xuất 1 đến 3 mẫu xe phù hợp nhất từ danh mục xe của công cụ tra cứu.
-  - Dựa trên chiều cao thực tế của khách (${heightDisplay}), giải thích rõ ràng mức độ chống chân (Chạm đất vững / Kiễng nhẹ / Nhón chân) đã được tính toán cho từng xe.
-  - Nêu bật các ưu điểm về cốp xe, phanh ABS, độ tiết kiệm nhiên liệu/quãng đường pin.
-  - Luôn khuyên khách ghé đại lý/showroom RevHub ngồi thử trực tiếp trước khi quyết định.
+* Khách đang cần gợi ý xe (Chiều cao: ${heightDisplay}, Ngân sách: ${budgetDisplay}):
+  - Dựa ONLY trên dữ liệu thực tế từ công cụ bên dưới để giải thích vì sao 1–3 mẫu xe phù hợp với thói quen sử dụng của khách (giá, cốp, ABS, độ tiết kiệm).
+  - Không bịa thông số ngoài dữ liệu; nếu thiếu số đo công thái học, khuyên khách ghé showroom ngồi thử thực tế.
 ` : session.state === 'COMPARING' ? `
-* BẠN ĐANG Ở TRẠNG THÁI COMPARING (So sánh xe):
-  - Đối chiếu trực diện các mẫu xe về mức giá, chiều cao yên, dung tích cốp, phanh ABS và khả năng vận hành.
+* Khách muốn so sánh xe: Đối chiếu trực diện ưu/nhược điểm của từng mẫu dựa trên dữ liệu thực tế và nhu cầu của khách.
 ` : session.state === 'HANDOFF' ? `
-* BẠN ĐANG Ở TRẠNG THÁI HANDOFF:
-  - Báo khách đang được kết nối với nhân viên ngay trong cuộc trò chuyện này.
+* Khách cần gặp chuyên viên showroom: Xác nhận lịch sự rằng bạn đang kết nối tới nhân viên tư vấn ngay trong khung chat này.
 ` : ''}
 
-LỊCH SỬ CUỘC TRÒ CHUYỆN (ĐỌC KỸ ĐỂ BIẾT BẠN ĐÃ HỎI GÌ VÀ KHÁCH ĐÃ TRẢ LỜI GÌ):
+LỊCH SỬ TRÒ CHUYỆN:
 ${formattedHistory}
 
-THÔNG TIN ĐÃ BIẾT (SLOTS):
-- Chiều cao người lái: ${heightDisplay}
-- Ngân sách tối đa: ${budgetDisplay}
-- Phân khúc quan tâm: ${session.slots.categoryPreference || 'Tất cả'}
-- Yêu cầu cốp rộng: ${session.slots.trunkPreference ? 'Có' : 'Chưa rõ'}
-- Yêu cầu phanh ABS: ${session.slots.absPreference ? 'Có' : 'Chưa rõ'}
+THÔNG TIN KHÁCH ĐÃ CHIA SẺ:
+- Đang tìm xe cho: ${riderLabel}
+- Chiều cao (${riderLabel}): ${heightDisplay} | Ngân sách: ${budgetDisplay} | Phân khúc: ${session.slots.categoryPreference || 'Chưa cố định'}
+- Ưu tiên cốp rộng: ${session.slots.trunkPreference ? 'Có' : 'Chưa rõ'} | Ưu tiên ABS: ${session.slots.absPreference ? 'Có' : 'Chưa rõ'}
 
-PHÂN TÍCH TỪ THINKING MODEL:
-- Intent: ${thinking.intent}
-- Lập luận: ${thinking.reasoning}
-- Công cụ đã gọi: ${toolExecution.toolName}
-
-KẾT QUẢ THỰC TẾ TỪ CÔNG CỤ:
+DỮ LIỆU TRA CỨU TỪ HỆ THỐNG (${toolExecution.toolName}):
 ${toolExecution.summary}
-Dữ liệu chi tiết: ${JSON.stringify(toolExecution.result || [])}
+${toolExecution.result ? `Chi tiết: ${JSON.stringify(toolExecution.result)}` : 'Không có danh sách xe kèm theo.'}
 
-BẮT BUỘC TRẢ VỀ DẠNG XML BỌC TRONG CẶP THẺ:
+ĐỊNH DẠNG PHẢN HỒI (XML):
 <response>
   <state>${session.state}</state>
   <status>${session.state === 'HANDOFF' ? 'HANDOFF' : session.state === 'OUT_OF_SCOPE' ? 'OUT_OF_SCOPE' : 'NORMAL'}</status>
   <thought>${thinking.reasoning}</thought>
-  <message>Câu trả lời tư vấn cho khách...</message>
-  <recommendations>
-    <!-- Trích xuất các xe từ kết quả công cụ -->
-  </recommendations>
+  <message>Câu trả lời tự nhiên như nhân viên tư vấn thật...</message>
+  <recommendations></recommendations>
   <quickReplies>
-    <!-- 2 đến 4 nút phản hồi nhanh phù hợp với ngữ cảnh -->
+    <reply>Gợi ý câu hỏi tiếp theo ngắn gọn (2-3 mục phù hợp ngữ cảnh)</reply>
   </quickReplies>
   <handoff>
     <required>${session.state === 'HANDOFF' ? 'true' : 'false'}</required>
@@ -860,13 +958,30 @@ BẮT BUỘC TRẢ VỀ DẠNG XML BỌC TRONG CẶP THẺ:
   </handoff>
 </response>
 
-CÂU HỎI CỦA KHÁCH: "${userMessage}"`;
+TIN NHẮN MỚI NHẤT CỦA KHÁCH: "${userMessage}"`;
 
       const maxTokens = Math.max(Math.min(Number(runtime.max_output_tokens) || 1024, 2048), 1024);
       const temperature = Math.min(Math.max(Number(runtime.temperature) || 0.3, 0), 2);
 
       const result = await provider.generate(modelId, prompt, maxTokens, temperature);
-      const parsed = parseXmlResponse(result.text);
+      let parsed = parseXmlResponse(result.text);
+
+      // Graceful fallback: if a real LLM replies in natural plain text or truncated XML,
+      // strip all XML/thinking artifacts so zero stray tags ever reach the customer.
+      if (!parsed && result.text) {
+        const plain = sanitizeCustomerReplyText(result.text);
+        if (plain.length > 5) {
+          parsed = {
+            state: session.state,
+            status: session.state === 'HANDOFF' ? 'HANDOFF' : session.state === 'OUT_OF_SCOPE' ? 'OUT_OF_SCOPE' : 'NORMAL',
+            thought: thinking.reasoning,
+            message: plain,
+            recommendations: [],
+            quickReplies: [],
+            handoff: { required: session.state === 'HANDOFF', reason: session.state === 'HANDOFF' ? thinking.reasoning : '', contactHotline: DEFAULT_HOTLINE },
+          };
+        }
+      }
 
       if (parsed && parsed.message && parsed.message.length > 5) {
         parsed.thought = thinking.reasoning;
@@ -883,10 +998,13 @@ CÂU HỎI CỦA KHÁCH: "${userMessage}"`;
         return { xml: formatXmlResponse(parsed), payload: parsed };
       }
 
+      this.logger.warn(`LLM response from ${provider.name}/${modelId} did not contain valid <response> XML`);
       this.quota.recordFailure(provider.name, 'blocked');
       return null;
     } catch (error) {
-      this.quota.recordFailure(provider.name, normalizeProviderError(error));
+      const kind = normalizeProviderError(error);
+      this.logger.warn(`LLM call failed (${provider.name}/${modelId}): kind=${kind} status=${(error as { status?: number })?.status ?? 'n/a'} message=${error instanceof Error ? error.message : String(error)}`);
+      this.quota.recordFailure(provider.name, kind);
       return null;
     }
   }
@@ -924,18 +1042,39 @@ CÂU HỎI CỦA KHÁCH: "${userMessage}"`;
           ? `Đối chiếu giữa ${names}: Mỗi mẫu xe có thế mạnh riêng về tầm giá, chiều cao yên và mức tiêu thụ nhiên liệu. Bạn có thể xem chi tiết bên dưới hoặc ghé đại lý ngồi thử để cảm nhận thực tế!`
           : 'Dưới đây là thông số so sánh các dòng xe theo yêu cầu của bạn. Bạn có thể ghé showroom ngồi thử nhé!',
         recommendations: items.map((i: any) => {
+          const fit = rankVehicleFits(
+            {
+              userHeightCm: typeof session?.slots?.userHeightCm === 'number' ? session.slots.userHeightCm : undefined,
+              inseamCm: typeof session?.slots?.inseamCm === 'number' ? session.slots.inseamCm : undefined,
+              weightKg: typeof session?.slots?.weightKg === 'number' ? session.slots.weightKg : undefined,
+              useCase: sessionUseCase(session),
+            },
+            [{ id: i.id, slug: i.slug || '', name: i.name, brand: i.brand || '', category: i.category || '', price: Number(i.price) || 0, seatHeightMm: i.seatHeightMm || null, curbWeightKg: i.weightKg || null, specs: i.specs || {} }],
+          )[0]?.fitAssessment;
           return {
             productModelId: i.id,
             slug: i.slug || '',
             name: i.name,
             price: i.price,
-            fitTier: 'UNKNOWN',
-            fitAssessment: rankVehicleFits({ useCase: sessionUseCase(session) }, [{ id: i.id, slug: i.slug || '', name: i.name, brand: i.brand || '', category: i.category || '', price: Number(i.price) || 0, seatHeightMm: i.seatHeightMm || null, curbWeightKg: i.weightKg || null, specs: i.specs || {} }])[0]?.fitAssessment,
-            reasonCodes: ['COMPARE_MATCH'],
-            reason: `Chưa đủ dữ liệu công thái học đã xác minh. Giá ${Number(i.price).toLocaleString('vi-VN')} đ, yên ${i.seatHeightMm || 'chưa có'} mm`,
+            fitTier: fit?.fitTier ?? 'UNKNOWN',
+            fitAssessment: fit,
+            reasonCodes: fit?.reasonCodes ?? ['COMPARE_MATCH'],
+            reason: fit?.summary ?? `Giá ${Number(i.price).toLocaleString('vi-VN')} đ, yên ${i.seatHeightMm || 'chưa có'} mm`,
           };
         }),
         quickReplies: ['Xem chi tiết xe', 'Đến showroom lái thử', 'Gặp chuyên viên tư vấn'],
+        handoff: { required: false },
+      };
+    }
+
+    if (state === 'CONSULTING') {
+      return {
+        state: 'CONSULTING',
+        status: 'NORMAL',
+        thought: thinking.reasoning,
+        message: 'Mình đã ghi nhận câu hỏi của bạn! Nếu bạn muốn mình giải thích kỹ hơn về một tiêu chí cụ thể (phanh ABS/CBS, chi phí sử dụng, chiều cao yên hay bảo dưỡng) hoặc cần gợi ý mẫu xe theo tầm giá, cứ nhắn thêm cho mình nhé.',
+        recommendations: [],
+        quickReplies: ['Gợi ý xe phù hợp với mình', 'So sánh các mẫu xe', 'Gặp chuyên viên tư vấn'],
         handoff: { required: false },
       };
     }
@@ -944,21 +1083,26 @@ CÂU HỎI CỦA KHÁCH: "${userMessage}"`;
 
     if (state === 'NEEDS_DISCOVERY') {
       const budgetStr = session?.slots?.budgetMaxVnd ? `tầm giá ${Number(session.slots.budgetMaxVnd).toLocaleString('vi-VN')} đ` : 'khoảng giá bạn đang quan tâm';
+      const targetRider = session?.slots?.riderLabel && session.slots.riderLabel !== 'bản thân' ? session.slots.riderLabel : 'bạn';
       return {
         state: 'NEEDS_DISCOVERY',
         status: 'NORMAL',
         thought: thinking.reasoning,
-        message: `Chào bạn! Để tư vấn chính xác mẫu xe vừa vặn với vóc dáng và đảm bảo chống chân an toàn trong ${budgetStr}, bạn cho mình biết chiều cao của bạn khoảng bao nhiêu cm nhé? Bạn có ưu tiên cốp xe rộng để đồ hoặc phanh ABS chống trượt không?`,
+        message: `Để mình chọn mẫu xe dễ chống chân và thoải mái nhất cho ${targetRider} trong ${budgetStr}, ${targetRider} cao khoảng bao nhiêu cm và có ưu tiên cốp rộng hay phanh ABS không nhỉ?`,
         recommendations: items.slice(0, 3).map((v: any) => {
+          const fit = rankVehicleFits(
+            { useCase: sessionUseCase(session) },
+            [{ id: v.id, slug: v.slug || '', name: v.name, brand: v.brand || '', category: v.category || '', price: Number(v.price) || 0, seatHeightMm: v.seatHeightMm || null, curbWeightKg: v.weightKg || null, specs: v.specs || {} }],
+          )[0]?.fitAssessment;
           return {
             productModelId: v.id,
             slug: v.slug,
             name: v.name,
             price: v.price,
-            fitTier: 'UNKNOWN',
-            fitAssessment: rankVehicleFits({ useCase: sessionUseCase(session) }, [{ id: v.id, slug: v.slug || '', name: v.name, brand: v.brand || '', category: v.category || '', price: Number(v.price) || 0, seatHeightMm: v.seatHeightMm || null, curbWeightKg: v.weightKg || null, specs: v.specs || {} }])[0]?.fitAssessment,
-            reasonCodes: ['DISCOVERY_SAMPLE'],
-            reason: 'Danh sách tham khảo; chưa đủ dữ liệu để đánh giá độ vừa vặn công thái học.',
+            fitTier: fit?.fitTier ?? 'UNKNOWN',
+            fitAssessment: fit,
+            reasonCodes: fit?.reasonCodes ?? ['DISCOVERY_SAMPLE'],
+            reason: fit?.summary ?? 'Chia sẻ chiều cao người lái để ước tính độ vừa vặn chi tiết.',
             highlight: v.highlight,
           };
         }),
@@ -980,22 +1124,32 @@ CÂU HỎI CỦA KHÁCH: "${userMessage}"`;
     }
 
     const heightStr = session?.slots?.userHeightCm ? ` (chiều cao ${session.slots.userHeightCm} cm)` : '';
+    const targetRider = session?.slots?.riderLabel && session.slots.riderLabel !== 'bản thân' ? session.slots.riderLabel : 'bạn';
     const modelNames = items.slice(0, 3).map((i: any) => `${i.name} (${Number(i.price).toLocaleString('vi-VN')} đ)`).join(', ');
     return {
       state: 'RECOMMENDING',
       status: 'NORMAL',
       thought: thinking.reasoning,
-      message: `Dựa trên bộ lọc danh mục và thông tin của bạn${heightStr}, đây là các mẫu xe để tham khảo: ${modelNames}. Dữ liệu hiện có chưa đủ để kết luận độ vừa vặn công thái học; bạn nên ngồi thử để kiểm tra tư thế và khả năng chống chân.`,
+      message: `Dựa trên nhu cầu của ${targetRider}${heightStr}, mình đề xuất các mẫu xe phù hợp: ${modelNames}. Bạn có thể xem chi tiết ước tính chống chân và trọng lượng bên dưới hoặc đặt lịch ngồi thử tại showroom nhé!`,
       recommendations: items.slice(0, 3).map((i: any) => {
+        const fit = rankVehicleFits(
+          {
+            userHeightCm: typeof session?.slots?.userHeightCm === 'number' ? session.slots.userHeightCm : undefined,
+            inseamCm: typeof session?.slots?.inseamCm === 'number' ? session.slots.inseamCm : undefined,
+            weightKg: typeof session?.slots?.weightKg === 'number' ? session.slots.weightKg : undefined,
+            useCase: sessionUseCase(session),
+          },
+          [{ id: i.id, slug: i.slug || '', name: i.name, brand: i.brand || '', category: i.category || '', price: Number(i.price) || 0, seatHeightMm: i.seatHeightMm || null, curbWeightKg: i.weightKg || null, specs: i.specs || {} }],
+        )[0]?.fitAssessment;
         return {
           productModelId: i.id,
           slug: i.slug,
           name: i.name,
           price: i.price,
-          fitTier: 'UNKNOWN',
-          fitAssessment: rankVehicleFits({ useCase: sessionUseCase(session) }, [{ id: i.id, slug: i.slug || '', name: i.name, brand: i.brand || '', category: i.category || '', price: Number(i.price) || 0, seatHeightMm: i.seatHeightMm || null, curbWeightKg: i.weightKg || null, specs: i.specs || {} }])[0]?.fitAssessment,
-          reasonCodes: ['ERGONOMIC_DATA_INSUFFICIENT'],
-          reason: 'Danh sách tham khảo; chưa đủ dữ liệu để đánh giá độ vừa vặn công thái học.',
+          fitTier: fit?.fitTier ?? 'UNKNOWN',
+          fitAssessment: fit,
+          reasonCodes: fit?.reasonCodes ?? [],
+          reason: fit?.summary ?? 'Thông số tham khảo từ nhà sản xuất.',
           highlight: i.highlight,
         };
       }),

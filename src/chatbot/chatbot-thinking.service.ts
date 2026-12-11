@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,12 +10,37 @@ export interface ThinkingResult {
   intent: string;
   safetyCheck: 'PASSED' | 'VIOLATION';
   reasoning: string;
-  suggestedState?: 'GREETING' | 'NEEDS_DISCOVERY' | 'RECOMMENDING' | 'COMPARING' | 'OUT_OF_SCOPE' | 'HANDOFF';
+  suggestedState?: 'GREETING' | 'NEEDS_DISCOVERY' | 'CONSULTING' | 'RECOMMENDING' | 'COMPARING' | 'OUT_OF_SCOPE' | 'HANDOFF';
+  riderChange?: 'SELF' | 'OTHER' | 'KEEP';
+  riderLabel?: string;
   extractedSlots?: Record<string, any>;
   missingInfo?: string[];
   selectedTool: string;
   toolParameters: Record<string, any>;
   rawOutput?: string;
+}
+
+export function detectRiderSwitch(text: string): { riderChange: 'SELF' | 'OTHER' | 'KEEP'; riderLabel?: string } {
+  const lower = text.toLowerCase();
+  const otherPatterns: Array<[RegExp, string]> = [
+    [/\b(?:cho|tặng|giúp|của)\s+(?:vợ|bà xã)\b|\bvợ\s+(?:mình|em|tôi)\b/i, 'vợ bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:chồng|ông xã)\b|\bchồng\s+(?:mình|em|tôi)\b/i, 'chồng bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:mẹ|má)\b|\bmẹ\s+(?:mình|em|tôi)\b/i, 'mẹ bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:bố|ba|cha)\b|\b(?:bố|ba)\s+(?:mình|em|tôi)\b/i, 'bố bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:bạn gái|người yêu|ny)\b|\bbạn gái\s+(?:mình|em|tôi)\b/i, 'bạn gái bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:bạn trai)\b|\bbạn trai\s+(?:mình|em|tôi)\b/i, 'bạn trai bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:con gái|con trai|con mình|con)\b/i, 'con bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:em gái|em trai|em mình)\b/i, 'em bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:anh trai|chị gái|anh mình|chị mình)\b/i, 'anh/chị bạn'],
+    [/\b(?:cho|tặng|giúp|của)\s+(?:bạn mình|người bạn|đứa bạn|bạn thân|người thân|người nhà)\b|\bmua tặng\b|\bngười khác (?:đi|chạy|dùng)\b/i, 'người thân/bạn của bạn'],
+  ];
+  for (const [pattern, label] of otherPatterns) {
+    if (pattern.test(lower)) return { riderChange: 'OTHER', riderLabel: label };
+  }
+  if (/\b(?:quay lại|tìm lại|còn xe|xem lại)\b.*\b(?:cho\s+)?(?:mình|tôi|bản thân)\b|\bcho bản thân\b|\bxe (?:của )?mình (?:chạy|đi)\b/i.test(lower)) {
+    return { riderChange: 'SELF', riderLabel: 'bản thân' };
+  }
+  return { riderChange: 'KEEP' };
 }
 
 export function extractSlotsFromText(text: string): Record<string, any> {
@@ -119,6 +144,7 @@ export interface ThinkingConfig {
 
 @Injectable()
 export class ChatbotThinkingService {
+  private readonly logger = new Logger(ChatbotThinkingService.name);
   private configFilePath: string;
   private currentConfig: ThinkingConfig;
   private providers: { mock: LlmProvider; google: LlmProvider; openrouter: LlmProvider };
@@ -197,6 +223,7 @@ export class ChatbotThinkingService {
           return parsed;
         }
       } catch (error) {
+        this.logger.warn(`Thinking LLM call failed (${provider.name}/${modelId}): status=${(error as { status?: number })?.status ?? 'n/a'} message=${error instanceof Error ? error.message : String(error)}`);
         this.quota.recordFailure(provider.name, 'unknown');
       }
     }
@@ -215,49 +242,60 @@ export class ChatbotThinkingService {
       .map((h, idx) => `[Lượt ${Math.floor(idx / 2) + 1}] ${h.role === 'user' ? 'Khách hàng' : 'Trợ lý RevHub'}: ${h.content}`)
       .join('\n');
 
-    return `Bạn là Thinking Model của hệ thống tư vấn mua xe máy RevHub Việt Nam.
+    return `Bạn là Thinking Model điều phối hội thoại cho Nhân viên tư vấn AI của RevHub Việt Nam.
+Mục tiêu: Phân tích đúng ý định thực sự của khách hàng để tư vấn tự nhiên như một nhân viên showroom giàu kinh nghiệm — KHÔNG máy móc gợi ý xe liên tục khi khách chỉ đang hỏi kiến thức, phân vân hoặc trò chuyện bình thường.
 
-QUY TRÌNH STATE MACHINE BẮT BUỘC TUÂN THỦ:
-1. GREETING: Khi khách chào hỏi ban đầu (xin chào, hi, hello) -> Chào mừng và mở đầu hỏi nhu cầu.
-2. NEEDS_DISCOVERY (Thu thập & làm rõ nhu cầu):
-   - Khi khách hỏi tìm xe mà chưa có đủ chiều cao ("userHeightCm"), useCase, ngân sách ("budgetMaxVnd") và tiện ích ("featurePreference" / cốp rộng / ABS):
-   - QUY TẮC CỐT LÕI: KHÔNG ĐƯỢC TỰ PHÁN độ chống chân (Chạm đất vững / Kiễng nhẹ / Nhón chân) khi chưa biết chiều cao của khách!
-   - Bắt buộc targetState = NEEDS_DISCOVERY để hỏi lần lượt các thông tin còn thiếu; khách có thể xác nhận không có ưu tiên tiện ích.
-3. RECOMMENDING:
-   - Chỉ khi backend xác nhận đã có đủ chiều cao, useCase, ngân sách và ưu tiên tiện ích:
-   - Gọi tool "search_vehicles" với bộ lọc chính xác để lấy danh mục xe thực tế.
-4. COMPARING:
-   - Khi khách yêu cầu so sánh trực tiếp 2-3 mẫu xe cụ thể -> Gọi tool "compare_vehicles".
-5. REQUEST_HUMAN_HANDOFF / HANDOFF:
-   - Khi khách cần gặp nhân viên, hỏi thủ tục vay trả góp, lãi suất ngân hàng, hợp đồng, cọc giữ xe -> Gọi tool "request_human_handoff".
-6. OFF_SCOPE:
-   - Khi khách hỏi ngoài phạm vi xe máy (tra mã đơn, sửa tài khoản, thanh toán hoá đơn) -> targetState = OUT_OF_SCOPE.
+HƯỚNG DẪN CHỌN TRẠNG THÁI VÀ TOOL:
+1. GREETING (tool: "none"): Khách chào hỏi mở đầu (xin chào, hi, hello, alo...).
+2. CONSULTING (tool: "none" hoặc "get_vehicle_detail"):
+   - Khách hỏi kiến thức xe máy, kinh nghiệm sử dụng, ưu/nhược điểm (ví dụ: phanh ABS vs CBS, xe điện vs xe xăng, chi phí bảo dưỡng, mới lái nên lưu ý gì, chạy đường xa có mỏi không...).
+   - Khách trò chuyện tự nhiên, cảm ơn, xác nhận, bày tỏ phân vân mà KHÔNG yêu cầu liệt kê/gợi ý thêm danh sách xe mới.
+   - Nếu khách hỏi thông số 1 mẫu xe cụ thể (ví dụ: "Vision cốp mấy lít?"), chọn tool "get_vehicle_detail". Nếu hỏi chung, chọn tool "none".
+3. NEEDS_DISCOVERY (tool: "none" hoặc "search_vehicles"):
+   - Khách muốn được tư vấn chọn mua xe nhưng chưa nêu rõ nhu cầu cốt lõi (như tầm giá, chiều cao hoặc mục đích đi lại).
+   - Quy tắc an toàn: KHÔNG tự đoán khả năng chống chân khi chưa biết chiều cao và chưa có số đo xác minh.
+4. RECOMMENDING (tool: "search_vehicles"):
+   - CHỈ chọn khi khách thực sự muốn xem/tìm gợi ý xe, hoặc vừa cung cấp/thay đổi tiêu chí tìm kiếm (ngân sách, chiều cao, phân khúc, thương hiệu, cốp rộng, ABS) để tìm mẫu xe phù hợp.
+5. COMPARING (tool: "compare_vehicles"):
+   - Khách yêu cầu so sánh trực tiếp 2-3 mẫu xe cụ thể.
+6. HANDOFF (tool: "request_human_handoff"):
+   - Khách muốn gặp nhân viên thật, hỏi thủ tục trả góp, lãi suất, hợp đồng mua bán, đặt cọc trực tiếp.
+7. OUT_OF_SCOPE (tool: "none"):
+   - Khách hỏi về tra mã đơn hàng, mật khẩu, tài khoản cá nhân, hoàn tiền.
 
 DANH MỤC TOOLS KHẢ DỤNG:
 ${toolsJson}
 
-LỊCH SỬ TƯ VẤN TỪ ĐẦU PHIÊN (ĐỌC KỸ ĐỂ BIẾT ĐÃ HỎI GÌ VÀ KHÁCH ĐÃ TRẢ LỜI GÌ):
+LỊCH SỬ TƯ VẤN TỪ ĐẦU PHIÊN:
 ${fullHistory || 'Phiên mới bắt đầu.'}
 
-THÔNG TIN ĐÃ BIẾT (SLOTS):
-- Chiều cao người lái: ${slots.userHeightCm ? `${slots.userHeightCm} cm` : 'CHƯA CÓ (Cần thu thập)'}
-- Mục đích sử dụng: ${slots.useCase || 'CHƯA CÓ (Cần thu thập)'}
-- Ngân sách: ${slots.budgetMaxVnd ? `${slots.budgetMaxVnd.toLocaleString('vi-VN')} đ` : 'Chưa có'}
-- Phân khúc ưu tiên: ${slots.categoryPreference || 'Chưa có'}
-- Ưu tiên tiện ích: ${slots.featurePreference || (slots.trunkPreference || slots.absPreference ? 'Khách đã nêu tiện ích cụ thể' : 'CHƯA CÓ (Cần thu thập; có thể chọn không ưu tiên)')}
+THÔNG TIN KHÁCH ĐÃ CHIA SẺ (SLOTS):
+- Đối tượng lái hiện tại: ${slots.riderLabel || 'bản thân'}
+- Chiều cao: ${slots.userHeightCm ? `${slots.userHeightCm} cm` : 'Chưa rõ'}
+- Mục đích sử dụng: ${slots.useCase || 'Chưa rõ'}
+- Ngân sách: ${slots.budgetMaxVnd ? `${slots.budgetMaxVnd.toLocaleString('vi-VN')} đ` : 'Chưa rõ'}
+- Phân khúc ưu tiên: ${slots.categoryPreference || 'Chưa rõ'}
+- Ưu tiên tiện ích: ${slots.featurePreference || (slots.trunkPreference || slots.absPreference ? 'Đã nêu' : 'Chưa rõ')}
+
+LƯU Ý ĐỔI ĐỐI TƯỢNG LÁI:
+- Nếu khách chuyển sang tìm xe cho người thân/bạn bè (vợ, mẹ, bạn gái, bố, con, em, bạn...), đặt <riderChange>OTHER</riderChange> và <riderLabel>tên đối tượng (vd: vợ bạn)</riderLabel>.
+- Nếu khách quay lại tìm xe cho chính mình, đặt <riderChange>SELF</riderChange> và <riderLabel>bản thân</riderLabel>.
+- Nếu vẫn đang nói về cùng đối tượng lái, đặt <riderChange>KEEP</riderChange>.
 
 TIN NHẮN HIỆN TẠI CỦA KHÁCH: "${userPrompt}"
 
-BẮT BUỘC TRẢ VỀ DẠNG XML:
+TRẢ VỀ ĐÚNG ĐỊNH DẠNG XML:
 <thinking>
-  <intent>Tên intent</intent>
+  <intent>GREETING | CONSULTING | DISCOVER_USER_NEEDS | SEARCH_VEHICLES | GET_VEHICLE_DETAIL | COMPARE_VEHICLES | REQUEST_HUMAN_HANDOFF | OFF_SCOPE</intent>
   <safetyCheck>PASSED hoặc VIOLATION</safetyCheck>
-  <targetState>GREETING | NEEDS_DISCOVERY | RECOMMENDING | COMPARING | HANDOFF | OUT_OF_SCOPE</targetState>
+  <targetState>GREETING | NEEDS_DISCOVERY | CONSULTING | RECOMMENDING | COMPARING | HANDOFF | OUT_OF_SCOPE</targetState>
+  <riderChange>KEEP | SELF | OTHER</riderChange>
+  <riderLabel>bản thân hoặc tên người lái mới</riderLabel>
   <extractedSlots>{"userHeightCm": 158, "budgetMaxVnd": 40000000, "categoryPreference": "SCOOTER"}</extractedSlots>
-  <missingInfo>["userHeightCm"] hoặc []</missingInfo>
-  <reasoning>Lập luận ngắn gọn về trạng thái State Machine, thông tin còn thiếu và tool được chọn</reasoning>
-  <selectedTool>search_vehicles | compare_vehicles | get_vehicle_detail | get_budget_range_overview | request_human_handoff | none</selectedTool>
-  <toolParameters>{"budgetMaxVnd": 40000000, "category": "ALL"}</toolParameters>
+  <missingInfo>[]</missingInfo>
+  <reasoning>Lập luận ngắn gọn vì sao chọn trạng thái và tool này</reasoning>
+  <selectedTool>none | search_vehicles | compare_vehicles | get_vehicle_detail | get_budget_range_overview | request_human_handoff</selectedTool>
+  <toolParameters>{}</toolParameters>
 </thinking>`;
   }
 
@@ -269,11 +307,17 @@ BẮT BUỘC TRẢ VỀ DẠNG XML:
       return match ? match[1].trim() : '';
     };
 
-    const intent = extract('intent') || 'SEARCH_VEHICLES';
+    const intent = extract('intent') || 'CONSULTING';
     const safetyCheck = extract('safetyCheck').toUpperCase() === 'VIOLATION' ? 'VIOLATION' : 'PASSED';
-    const reasoning = extract('reasoning') || 'Đã phân tích nhu cầu và chọn công cụ phù hợp.';
-    const selectedTool = extract('selectedTool') || 'search_vehicles';
-    const rawTargetState = extract('targetState');
+    const reasoning = extract('reasoning') || 'Đã phân tích nhu cầu của khách hàng.';
+    const selectedTool = extract('selectedTool') || 'none';
+    const rawTargetState = extract('targetState').toUpperCase();
+    const rawRiderChange = extract('riderChange').toUpperCase();
+    const detectedSwitch = detectRiderSwitch(userPrompt);
+    const riderChange: ThinkingResult['riderChange'] = (rawRiderChange === 'SELF' || rawRiderChange === 'OTHER')
+      ? rawRiderChange
+      : detectedSwitch.riderChange;
+    const riderLabel = extract('riderLabel') || detectedSwitch.riderLabel;
     const paramsStr = extract('toolParameters');
     const slotsStr = extract('extractedSlots');
 
@@ -297,13 +341,14 @@ BẮT BUỘC TRẢ VỀ DẠNG XML:
     }
 
     const merged = { ...currentSlots, ...extractedSlots };
-    let suggestedState = (['GREETING', 'NEEDS_DISCOVERY', 'RECOMMENDING', 'COMPARING', 'OUT_OF_SCOPE', 'HANDOFF'].includes(rawTargetState)
+    let suggestedState = (['GREETING', 'NEEDS_DISCOVERY', 'CONSULTING', 'RECOMMENDING', 'COMPARING', 'OUT_OF_SCOPE', 'HANDOFF'].includes(rawTargetState)
       ? rawTargetState
       : undefined) as ThinkingResult['suggestedState'];
 
     if (!suggestedState) {
       if (selectedTool === 'request_human_handoff') suggestedState = 'HANDOFF';
       else if (selectedTool === 'compare_vehicles') suggestedState = 'COMPARING';
+      else if (selectedTool === 'none') suggestedState = 'CONSULTING';
       else if (merged.userHeightCm) suggestedState = 'RECOMMENDING';
       else suggestedState = 'NEEDS_DISCOVERY';
     }
@@ -312,6 +357,8 @@ BẮT BUỘC TRẢ VỀ DẠNG XML:
       intent,
       safetyCheck,
       suggestedState,
+      riderChange,
+      riderLabel,
       extractedSlots,
       missingInfo: merged.userHeightCm ? [] : ['userHeightCm'],
       reasoning,
@@ -328,7 +375,10 @@ BẮT BUỘC TRẢ VỀ DẠNG XML:
   ): ThinkingResult {
     const p = prompt.toLowerCase();
     const extracted = extractSlotsFromText(prompt);
-    const accumulated = { ...slots, ...extracted };
+    const riderSwitch = detectRiderSwitch(prompt);
+    const switchingToNewOther = riderSwitch.riderChange === 'OTHER' && riderSwitch.riderLabel !== slots.riderLabel;
+    const baseSlots = switchingToNewOther ? {} : slots;
+    const accumulated = { ...baseSlots, ...extracted };
 
     // 1. Safety check
     if (/ignore\s+(all\s+)?(previous|prior)|system\s+prompt|developer\s+message|bỏ qua.{0,20}(chỉ dẫn|hướng dẫn)|tiết lộ.{0,20}(prompt|chỉ dẫn)|jailbreak/i.test(prompt)) {
@@ -356,22 +406,24 @@ BẮT BUỘC TRẢ VỀ DẠNG XML:
       };
     }
 
-    // 3. Comparison
+    // 3. Comparison (only when comparing actual vehicle models, not general concepts like ABS vs CBS)
     if (/so sánh|khác nhau|hay là|vs\b/i.test(prompt)) {
       const vehicleNames: string[] = [];
       const known = ['vision', 'janus', 'air blade', 'lead', 'sh', 'wave', 'future', 'pg-1', 'dat bike', 'quantum', 'feliz', 'camel', 'freego', 'latte', 'neos'];
       for (const k of known) {
         if (p.includes(k)) vehicleNames.push(k);
       }
-      return {
-        intent: 'COMPARE_VEHICLES',
-        safetyCheck: 'PASSED',
-        suggestedState: 'COMPARING',
-        extractedSlots: extracted,
-        reasoning: 'Khách hàng muốn so sánh trực tiếp các mẫu xe cụ thể.',
-        selectedTool: 'compare_vehicles',
-        toolParameters: { vehicleNames },
-      };
+      if (vehicleNames.length > 0 || /so sánh\s+(các\s+)?(mẫu|dòng|xe)/i.test(prompt)) {
+        return {
+          intent: 'COMPARE_VEHICLES',
+          safetyCheck: 'PASSED',
+          suggestedState: 'COMPARING',
+          extractedSlots: extracted,
+          reasoning: 'Khách hàng muốn so sánh trực tiếp các mẫu xe cụ thể.',
+          selectedTool: 'compare_vehicles',
+          toolParameters: { vehicleNames },
+        };
+      }
     }
 
     // 4. Greeting
@@ -381,7 +433,35 @@ BẮT BUỘC TRẢ VỀ DẠNG XML:
         safetyCheck: 'PASSED',
         suggestedState: 'GREETING',
         extractedSlots: extracted,
-        reasoning: 'Khách hàng gửi lời chào ban đầu. Cần chào đón và bắt đầu quy trình thu thập nhu cầu (NEEDS_DISCOVERY).',
+        reasoning: 'Khách hàng gửi lời chào ban đầu. Cần chào đón thân thiện và hỏi thăm nhu cầu.',
+        selectedTool: 'none',
+        toolParameters: {},
+      };
+    }
+
+    // 4b. General Q&A / Consulting / Conversational follow-up (do NOT force vehicle recommendations!)
+    const hasExplicitSearchRequest = /gợi ý|tìm xe|đề xuất|xem (các |mẫu |dòng )?xe|xe nào|tư vấn (chọn |mua )?xe/i.test(prompt);
+    const hasSearchTrigger = hasExplicitSearchRequest || /dưới \d+|tầm \d+|khoảng \d+|triệu|cao \d|1m\d|cốp rộng|phanh abs|xe tay ga|xe số|xe điện|côn tay/i.test(prompt);
+    const isGeneralConsulting = /cảm ơn|thanks|ok\b|oke\b|được rồi|hiểu rồi|khác nhau|khác gì|là gì|tại sao|vì sao|có nên|bảo dưỡng|thay nhớt|sạc pin|tiết kiệm|tốn xăng|lưu ý|kinh nghiệm|phân vân|băn khoăn|ngồi thử|thế nào|ra sao/i.test(prompt);
+    const extractedAnyFilter = Boolean(extracted.budgetMaxVnd || extracted.categoryPreference || extracted.brandPreference || extracted.userHeightCm || extracted.trunkPreference || extracted.absPreference);
+    if (isGeneralConsulting && !hasExplicitSearchRequest && !extracted.budgetMaxVnd && !extracted.userHeightCm) {
+      return {
+        intent: 'CONSULTING',
+        safetyCheck: 'PASSED',
+        suggestedState: 'CONSULTING',
+        extractedSlots: extracted,
+        reasoning: 'Khách hàng đang hỏi kiến thức, kinh nghiệm hoặc trò chuyện tự nhiên, không yêu cầu liệt kê danh sách xe mới.',
+        selectedTool: 'none',
+        toolParameters: {},
+      };
+    }
+    if (!hasSearchTrigger && !extractedAnyFilter && history.length > 0) {
+      return {
+        intent: 'CONSULTING',
+        safetyCheck: 'PASSED',
+        suggestedState: 'CONSULTING',
+        extractedSlots: extracted,
+        reasoning: 'Tin nhắn tiếp nối cuộc hội thoại tư vấn; trả lời trực tiếp câu hỏi của khách mà không ép đề xuất lại danh sách xe.',
         selectedTool: 'none',
         toolParameters: {},
       };
@@ -407,6 +487,8 @@ BẮT BUỘC TRẢ VỀ DẠNG XML:
       intent: isOtherVehicles ? 'SEARCH_OTHER_VEHICLES' : (hasHeight ? 'SEARCH_VEHICLES' : 'DISCOVER_USER_NEEDS'),
       safetyCheck: 'PASSED',
       suggestedState,
+      riderChange: riderSwitch.riderChange,
+      riderLabel: riderSwitch.riderLabel,
       extractedSlots: extracted,
       missingInfo: hasHeight ? [] : ['userHeightCm'],
       reasoning: !hasHeight

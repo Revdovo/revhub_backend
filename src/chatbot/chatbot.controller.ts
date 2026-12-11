@@ -6,7 +6,7 @@ import { Public } from '../common/auth/public.decorator';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import { Roles } from '../common/auth/roles.decorator';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
-import { ChatbotService } from './chatbot.service';
+import { ChatbotService, sanitizeCustomerReplyText } from './chatbot.service';
 import { ChatbotConversationsService } from './chatbot-conversations.service';
 import { ChatbotRealtimeService } from './chatbot-realtime.service';
 
@@ -26,7 +26,7 @@ class TestRideRequestDto {
 }
 
 function customerSafeText(value: unknown) {
-  return String(value ?? '')
+  return sanitizeCustomerReplyText(String(value ?? ''))
     .replace(/\b(search_vehicles|compare_vehicles|get_vehicle_detail|get_budget_range_overview|request_human_handoff)\b/gi, '')
     .replace(/hotline\s*[:\-]?\s*[\d\s-]*/gi, 'nhân viên ngay trong cuộc trò chuyện')
     .replace(/\b1900\s*\d{3,5}\b/g, '')
