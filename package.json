@@ -9,9 +9,12 @@
     "build": "nest build",
     "start": "node --use-system-ca dist/main.js",
     "start:dev": "node --use-system-ca ./node_modules/@nestjs/cli/bin/nest.js start --watch",
-    "test": "jest",
-    "test:watch": "jest --watch",
-    "test:node": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types --test test/config/env.validation.test.mjs test/common/supabase-error.mapper.test.mjs test/common/auth/auth.policy.test.mjs test/common/auth/roles.policy.test.mjs",
+    "test": "jest --config jest.unit.config.js",
+    "test:unit": "jest --config jest.unit.config.js",
+    "test:unit:cov": "jest --config jest.unit.config.js --coverage",
+    "test:integration": "jest --config jest.integration.config.js --runInBand",
+    "test:watch": "jest --config jest.unit.config.js --watch",
+    "test:all": "npm run test:unit:cov && npm run test:integration",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
@@ -37,31 +40,11 @@
     "@types/node": "^24.0.0",
     "@types/supertest": "^6.0.3",
     "jest": "^30.0.0",
+    "jest-html-reporters": "^4.0.0",
     "supabase": "^3.0.0",
     "supertest": "^7.1.4",
     "ts-jest": "^29.4.1",
     "ts-node": "^10.9.2",
     "typescript": "~5.9.2"
-  },
-  "jest": {
-    "moduleFileExtensions": [
-      "js",
-      "json",
-      "ts"
-    ],
-    "rootDir": ".",
-    "testRegex": ".spec.ts$",
-    "transform": {
-      "^.+\\.(t|j)s$": [
-        "ts-jest",
-        {
-          "tsconfig": "tsconfig.spec.json"
-        }
-      ]
-    },
-    "collectCoverageFrom": [
-      "src/**/*.ts"
-    ],
-    "testEnvironment": "node"
   }
 }

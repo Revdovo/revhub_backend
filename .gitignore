@@ -23,6 +23,7 @@ pnpm-debug.log*
 .jest-cache/
 test-results/
 playwright-report/
+reports/
 
 # Locally uploaded/generated runtime files and private AI configuration.
 # `data/chatbot-thinking-settings.json` is written by the app at runtime;
