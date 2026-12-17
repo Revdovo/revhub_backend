@@ -24,29 +24,12 @@ pnpm-debug.log*
 test-results/
 playwright-report/
 reports/
+docs/
 
-# Locally uploaded/generated runtime files and private AI configuration.
-# `data/chatbot-thinking-settings.json` is written by the app at runtime;
-# production configuration should be supplied through environment variables.
+# Local runtime uploads and generated files
 uploads/
 storage/
 data/chatbot-thinking-settings.json
-ai-data/
-ai-cache/
-ai-logs/
-prompts/local/
-models/
-*.gguf
-*.safetensors
-*.onnx
-*.pt
-*.pth
-
-# Local AI coding-tool state and notes
-.agents/
-.codex/
-.superpowers/
-docs/superpowers/
 
 # Private credentials, certificates, and service-account files
 *.pem
