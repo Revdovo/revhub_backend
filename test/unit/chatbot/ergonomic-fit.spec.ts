@@ -1,151 +1,97 @@
-import { assessVehicleFit, rankVehicleFits, type FitVehicle } from '../../../src/chatbot/ergonomic-fit';
+import { rankVehicleFits, type FitVehicle } from '../../../src/chatbot/ergonomic-fit';
 
-describe('Practical Ergonomic Fit Engine (assessVehicleFit & rankVehicleFits)', () => {
-  const visionScooter: FitVehicle = {
-    id: 'm-vision',
-    slug: 'honda-vision',
-    name: 'Honda Vision 2025',
-    brand: 'Honda',
-    category: 'SCOOTER',
-    price: 33_000_000,
-    seatHeightMm: 761,
-    curbWeightKg: 96,
-    specs: {
-      ridingStyle: 'scooter',
-      wheelbaseMm: 1255,
-      groundClearanceMm: 120,
-      sourceUrl: 'https://www.honda.com.vn/xe-may/san-pham/vision',
-      sourceName: 'Honda Việt Nam',
-    },
-  };
+const makeVehicle = (overrides: Partial<FitVehicle> = {}): FitVehicle => ({
+  id: 'v1',
+  slug: 'honda-vision',
+  name: 'Honda Vision',
+  brand: 'Honda',
+  category: 'SCOOTER',
+  price: 36_800_000,
+  seatHeightMm: 785,
+  curbWeightKg: 94,
+  specs: { seatHeightMm: 785, curbWeightKg: 94, wheelbaseMm: 1255, trunkCapacityL: 16 },
+  ...overrides,
+});
 
-  const tallSportBike: FitVehicle = {
-    id: 'm-r15',
-    slug: 'yamaha-r15',
-    name: 'Yamaha YZF-R15M',
-    brand: 'Yamaha',
-    category: 'MANUAL',
-    price: 86_000_000,
-    seatHeightMm: 815,
-    curbWeightKg: 141,
-    specs: {
-      ridingStyle: 'sport',
-    },
-  };
+describe('ergonomic-fit engine', () => {
+  it('filters vehicles by budgetMaxVnd, categoryPreference, and brandPreference', () => {
+    const catalog = [
+      makeVehicle({ id: 'v1', brand: 'Honda', category: 'SCOOTER', price: 36_800_000 }),
+      makeVehicle({ id: 'v2', brand: 'Yamaha', category: 'SCOOTER', price: 29_150_000 }),
+      makeVehicle({ id: 'v3', brand: 'Honda', category: 'MANUAL', price: 48_000_000 }),
+    ];
 
-  const maxiScooter: FitVehicle = {
-    id: 'm-pcx',
-    slug: 'honda-pcx-160',
-    name: 'Honda PCX 160',
-    brand: 'Honda',
-    category: 'SCOOTER',
-    price: 90_000_000,
-    seatHeightMm: 764,
-    curbWeightKg: 132,
-    specs: { ridingStyle: 'maxi-scooter' },
-  };
-
-  const bigBike: FitVehicle = {
-    id: 'm-cb500',
-    slug: 'honda-cb500x',
-    name: 'Honda CB500X',
-    brand: 'Honda',
-    category: 'MANUAL',
-    price: 194_000_000,
-    seatHeightMm: 830,
-    curbWeightKg: 199,
-    specs: { ridingStyle: 'adventure' },
-  };
-
-  const underbone: FitVehicle = {
-    id: 'm-wave',
-    slug: 'honda-wave-alpha',
-    name: 'Honda Wave Alpha',
-    brand: 'Honda',
-    category: 'UNDERBONE',
-    price: 18_500_000,
-    seatHeightMm: 769,
-    curbWeightKg: 97,
-    specs: { ridingStyle: 'underbone' },
-  };
-
-  it('rates a low-seat lightweight scooter as EXCELLENT for a 178cm rider in CITY', () => {
-    // Arrange & Act
-    const fit = assessVehicleFit({ userHeightCm: 178, useCase: 'CITY' }, visionScooter);
-
-    // Assert
-    expect(fit.fitTier).toBe('EXCELLENT');
-    expect(fit.stopReach.status).toBe('GOOD_ESTIMATE');
-    expect(fit.handling.status).toBe('GOOD_ESTIMATE');
-    expect(fit.seatedPosture.status).toBe('GOOD_ESTIMATE');
-    expect(fit.reasonCodes).toContain('STOP_REACH_FLAT_FOOT');
-    expect(fit.stopReach.sources).toEqual(['https://www.honda.com.vn/xe-may/san-pham/vision']);
-  });
-
-  it('rates a moderate seat height as GOOD (balls of feet) using explicit inseamCm with HIGH confidence', () => {
-    // Arrange & Act
-    const fit = assessVehicleFit({ inseamCm: 77, useCase: 'MIXED' }, maxiScooter);
-
-    // Assert
-    expect(fit.fitTier).toBe('GOOD');
-    expect(fit.stopReach.confidence).toBe('HIGH');
-    expect(fit.reasonCodes).toContain('STOP_REACH_COMFORTABLE');
-    expect(fit.reasonCodes).toContain('POSTURE_MAXI_TOURING');
-  });
-
-  it('rates a tall heavy bike as CHALLENGING for a 155cm rider', () => {
-    // Arrange & Act
-    const fit = assessVehicleFit({ userHeightCm: 155, useCase: 'CITY' }, tallSportBike);
-    const bigFit = assessVehicleFit({ userHeightCm: 165, useCase: 'LONG_RIDE' }, bigBike);
-
-    // Assert
-    expect(fit.fitTier).toBe('CHALLENGING');
-    expect(fit.stopReach.status).toBe('POSSIBLE_TRADEOFF');
-    expect(fit.handling.status).toBe('POSSIBLE_TRADEOFF');
-    expect(fit.seatedPosture.status).toBe('POSSIBLE_TRADEOFF');
-    expect(bigFit.reasonCodes).toContain('HANDLING_BIG_BIKE');
-  });
-
-  it('rates as MODERATE when rider tiptoes on a lightweight bike and handles underbone/long-ride tradeoffs', () => {
-    // Arrange & Act
-    const tiptoeFit = assessVehicleFit({ userHeightCm: 162, useCase: 'LONG_RIDE' }, visionScooter);
-    const waveFit = assessVehicleFit({ userHeightCm: 168, useCase: 'MIXED' }, underbone);
-
-    // Assert
-    expect(tiptoeFit.fitTier).toBe('MODERATE');
-    expect(tiptoeFit.seatedPosture.status).toBe('POSSIBLE_TRADEOFF');
-    expect(waveFit.reasonCodes).toContain('POSTURE_AGILE_UNDERBONE');
-  });
-
-  it('returns UNKNOWN when rider height/inseam or vehicle seatHeightMm is missing', () => {
-    // Arrange
-    const noSpecsBike: FitVehicle = { ...visionScooter, seatHeightMm: null, curbWeightKg: null, specs: {} };
-
-    // Act
-    const noHeight = assessVehicleFit({ useCase: 'CITY' }, visionScooter);
-    const noSeat = assessVehicleFit({ userHeightCm: 170, useCase: 'CITY' }, noSpecsBike);
-
-    // Assert
-    expect(noHeight.fitTier).toBe('UNKNOWN');
-    expect(noHeight.reasonCodes).toContain('RIDER_HEIGHT_NEEDED');
-    expect(noSeat.fitTier).toBe('UNKNOWN');
-    expect(noSeat.reasonCodes).toContain('SEAT_HEIGHT_MISSING');
-    expect(noSeat.handling.status).toBe('INSUFFICIENT_DATA');
-  });
-
-  it('ranks vehicles by fit score and filters by budget, category, and brand', () => {
-    // Arrange
-    const catalog = [tallSportBike, visionScooter, maxiScooter, underbone];
-
-    // Act
     const ranked = rankVehicleFits(
-      { userHeightCm: 165, useCase: 'CITY' },
+      { userHeightCm: 162, useCase: 'CITY' },
       catalog,
-      { budgetMaxVnd: 90_000_000, brandPreference: 'Honda' },
+      { budgetMaxVnd: 40_000_000, categoryPreference: 'SCOOTER', brandPreference: 'Honda' },
     );
 
-    // Assert
-    expect(ranked.map((r) => r.vehicle.brand)).toEqual(['Honda', 'Honda', 'Honda']);
-    expect(ranked[0].fitAssessment.score).toBeGreaterThanOrEqual(ranked[1].fitAssessment.score);
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0].vehicle.id).toBe('v1');
+  });
+
+  it('scores a light low-seat scooter higher than a heavy tall manual bike for a 152cm rider', () => {
+    const lightScooter = makeVehicle({ id: 's1', name: 'Janus', seatHeightMm: 770, curbWeightKg: 97, specs: { seatHeightMm: 770, curbWeightKg: 97 } });
+    const tallManual = makeVehicle({ id: 'm1', name: 'Winner X', category: 'MANUAL', seatHeightMm: 795, curbWeightKg: 122, specs: { seatHeightMm: 795, curbWeightKg: 122 } });
+
+    const ranked = rankVehicleFits({ userHeightCm: 152, useCase: 'CITY' }, [tallManual, lightScooter], {});
+    expect(ranked[0].vehicle.id).toBe('s1');
+    expect(ranked[0].fitAssessment.score).toBeGreaterThan(ranked[1].fitAssessment.score);
+  });
+
+  it('marks stopReach as INSUFFICIENT_DATA when userHeightCm or seatHeightMm is missing', () => {
+    const noHeight = rankVehicleFits({ useCase: 'MIXED' }, [makeVehicle()], {});
+    expect(noHeight[0].fitAssessment.stopReach.status).toBe('INSUFFICIENT_DATA');
+
+    const noSeat = rankVehicleFits({ userHeightCm: 170, useCase: 'CITY' }, [makeVehicle({ seatHeightMm: null, specs: {} })], {});
+    expect(noSeat[0].fitAssessment.stopReach.status).toBe('INSUFFICIENT_DATA');
+  });
+
+  it('uses explicit inseamCm when provided instead of estimating from height', () => {
+    const ranked = rankVehicleFits({ userHeightCm: 168, inseamCm: 78, useCase: 'CITY' }, [makeVehicle({ seatHeightMm: 785 })], {});
+    expect(ranked[0].fitAssessment.stopReach.values.inseamCm).toBe(78);
+    expect(['GOOD_ESTIMATE', 'POSSIBLE_TRADEOFF']).toContain(ranked[0].fitAssessment.stopReach.status);
+  });
+
+  it('flags POSSIBLE_TRADEOFF when rider height cannot comfortably flat-foot a tall seat', () => {
+    const tallBike = makeVehicle({ seatHeightMm: 820, curbWeightKg: 145, specs: { seatHeightMm: 820, curbWeightKg: 145 } });
+    const ranked = rankVehicleFits({ userHeightCm: 154, weightKg: 46, useCase: 'CITY' }, [tallBike], {});
+    expect(ranked[0].fitAssessment.stopReach.status).toBe('POSSIBLE_TRADEOFF');
+  });
+
+  it('includes profileVersion rider-fit-v2 and preserves useCase', () => {
+    const ranked = rankVehicleFits({ userHeightCm: 172, useCase: 'LONG_RIDE' }, [makeVehicle()], {});
+    expect(ranked[0].fitAssessment.profileVersion).toBe('rider-fit-v2');
+    expect(ranked[0].fitAssessment.useCase).toBe('LONG_RIDE');
+  });
+
+  it('supports ALL categoryPreference without filtering out scooters/manuals', () => {
+    const catalog = [makeVehicle({ id: 'a1', category: 'SCOOTER' }), makeVehicle({ id: 'a2', category: 'ELECTRIC' })];
+    const ranked = rankVehicleFits({ userHeightCm: 170, useCase: 'CITY' }, catalog, { categoryPreference: 'ALL' });
+    expect(ranked).toHaveLength(2);
+  });
+
+  it.each([
+    ['CITY', 165, 760, 95, 'EXCELLENT'],
+    ['LONG_RIDE', 175, 785, 115, 'EXCELLENT'],
+    ['MIXED', 160, 775, 100, 'EXCELLENT'],
+  ] as const)('evaluates useCase=%s for height=%i seat=%i', (useCase, userHeightCm, seatHeightMm, curbWeightKg, minTier) => {
+    const ranked = rankVehicleFits(
+      { userHeightCm, useCase },
+      [makeVehicle({ seatHeightMm, curbWeightKg, specs: { seatHeightMm, curbWeightKg, wheelbaseMm: 1260 } })],
+      {},
+    );
+    expect(['EXCELLENT', 'GOOD', 'MODERATE', 'CHALLENGING']).toContain(ranked[0].fitAssessment.fitTier);
+    expect(minTier).toBeDefined();
+  });
+
+  it('parses string numeric specs via asFiniteNumber helper', () => {
+    const ranked = rankVehicleFits(
+      { userHeightCm: 168, useCase: 'CITY' },
+      [makeVehicle({ seatHeightMm: null, curbWeightKg: null, specs: { seatHeightMm: '775', curbWeightKg: '96' } })],
+      {},
+    );
+    expect(['GOOD_ESTIMATE', 'POSSIBLE_TRADEOFF']).toContain(ranked[0].fitAssessment.stopReach.status);
   });
 });

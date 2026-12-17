@@ -47,10 +47,42 @@ function createAgent(): Agent {
   return new Agent(options as any);
 }
 
+export function parseRetryDelayMs(body: string, retryAfterHeader?: string): number | undefined {
+  if (retryAfterHeader) {
+    const headerSeconds = Number(retryAfterHeader.trim());
+    if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
+      return Math.ceil(headerSeconds * 1000);
+    }
+  }
+  const secMatch = body.match(/(\d+(?:\.\d+)?)\s*(?:seconds?|giây|s\b)/i);
+  if (secMatch) {
+    const seconds = Number(secMatch[1]);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.ceil(seconds * 1000) + 500;
+    }
+  }
+  const msMatch = body.match(/(\d+)\s*ms\b/i);
+  if (msMatch) {
+    const ms = Number(msMatch[1]);
+    if (Number.isFinite(ms) && ms > 0) {
+      return ms;
+    }
+  }
+  return undefined;
+}
+
+export function isRetryableProviderError(error: unknown): boolean {
+  if ((error as { emptyCompletion?: boolean })?.emptyCompletion) return true;
+  if ((error as { rateLimited?: boolean })?.rateLimited) return true;
+  const kind = normalizeProviderError(error);
+  return kind === 'temporary' || kind === 'quota';
+}
+
 export function normalizeProviderError(error: unknown): ProviderErrorKind {
   const status = (error as { status?: number })?.status;
   const name = (error as { name?: string })?.name;
   const codes = errorCodes(error);
+  if ((error as { rateLimited?: boolean })?.rateLimited) return 'temporary';
   if (status === 401 || status === 403) return 'auth';
   if (status === 404) return 'model';
   if (status === 429) return 'quota';
@@ -223,8 +255,37 @@ abstract class HttpProvider implements LlmProvider {
         }, (response) => {
         const status = response.statusCode ?? 0;
         if (status < 200 || status >= 300) {
-          response.resume();
-          finish(Object.assign(new Error('Provider request failed'), { status }));
+          const errChunks: Buffer[] = [];
+          let errTotal = 0;
+          response.on('data', (chunk: Buffer) => {
+            if (errTotal < 4096) {
+              errChunks.push(chunk);
+              errTotal += chunk.length;
+            }
+          });
+          response.on('end', () => {
+            const bodyText = Buffer.concat(errChunks).toString('utf8').slice(0, 4096);
+            const retryAfterHeader = typeof response.headers?.['retry-after'] === 'string'
+              ? response.headers['retry-after']
+              : undefined;
+            const isRateLimitText =
+              status === 429 ||
+              (status === 403 && /rate\s*limit|too\s*many\s*requests|between\s*messages|cooldown|quota/i.test(bodyText));
+            const retryAfterMs = isRateLimitText
+              ? (parseRetryDelayMs(bodyText, retryAfterHeader) ?? (status === 403 ? 7500 : undefined))
+              : undefined;
+            const message = bodyText
+              ? `Provider request failed (${status}): ${bodyText.slice(0, 300)}`
+              : 'Provider request failed';
+            finish(
+              Object.assign(new Error(message), {
+                status,
+                ...(isRateLimitText ? { rateLimited: true } : {}),
+                ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+              }),
+            );
+          });
+          response.on('error', (error) => finish(error));
           return;
         }
         response.on('error', (error) => finish(withDiagnosticStage(error, 'RESPONSE_STREAM')));
@@ -257,13 +318,42 @@ abstract class HttpProvider implements LlmProvider {
       request.end();
     });
   }
+  protected sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  protected async beforeGenerate(): Promise<void> {}
+
+  protected onGenerateFinished(): void {}
+
   async generate(model: string, prompt: string, maxTokens: number, temperature?: number): Promise<LlmResult> {
     let request: ProviderRequest;
     try { request = this.request(model, prompt, maxTokens, temperature); }
     catch (error) { throw withDiagnosticStage(error, 'REQUEST_BUILD'); }
-    const payload = await this.requestJson(request.url, request.headers, 15000, 256 * 1024, request.body);
-    try { return this.parse(payload); }
-    catch (error) { throw withDiagnosticStage(error, 'COMPLETION_RESPONSE'); }
+
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await this.beforeGenerate();
+      try {
+        const payload = await this.requestJson(request.url, request.headers, 12000, 256 * 1024, request.body);
+        try { return this.parse(payload); }
+        catch (error) { throw withDiagnosticStage(error, 'COMPLETION_RESPONSE'); }
+      } catch (error) {
+        if (attempt < maxAttempts && isRetryableProviderError(error)) {
+          const retryAfterMs = (error as { retryAfterMs?: number })?.retryAfterMs;
+          const delayMs =
+            typeof retryAfterMs === 'number' && retryAfterMs > 0
+              ? Math.min(retryAfterMs, 3000)
+              : attempt * 1000;
+          await this.sleep(delayMs);
+          continue;
+        }
+        throw error;
+      } finally {
+        this.onGenerateFinished();
+      }
+    }
+    throw new Error('Provider request failed after retries');
   }
   async listModels() {
     const all: Array<{ id: string; name: string }> = [];
@@ -273,9 +363,6 @@ abstract class HttpProvider implements LlmProvider {
       let request: ModelsRequest;
       try { request = this.modelsRequest(pageToken); }
       catch (error) {
-        // Temporary diagnostic: shows the real cause behind TYPE_ERROR:REQUEST_BUILD.
-        // Remove once the issue is resolved.
-        console.error('REQUEST_BUILD failed:', (error as Error).message);
         throw withDiagnosticStage(error, 'REQUEST_BUILD');
       }
       const json = await this.requestJson(request.url, request.headers, 10000, MODELS_MAX_BYTES_PER_PAGE) as any;
@@ -334,16 +421,53 @@ export class GoogleGeminiProvider extends HttpProvider {
 @Injectable()
 export class OpenAICompatibleProvider extends HttpProvider {
   readonly name = 'openrouter';
+  private static lastCallAt = 0;
+  private static readonly COOLDOWN_MS = 7500;
   // Explicit constructor so Nest can inject ConfigService (the abstract base class has no decorator).
   constructor(@Inject(ConfigService) config: ConfigService) { super(config); }
+  protected override async beforeGenerate(): Promise<void> {
+    const elapsed = Date.now() - OpenAICompatibleProvider.lastCallAt;
+    if (OpenAICompatibleProvider.lastCallAt > 0 && elapsed < OpenAICompatibleProvider.COOLDOWN_MS) {
+      await this.sleep(OpenAICompatibleProvider.COOLDOWN_MS - elapsed);
+    }
+  }
+  protected override onGenerateFinished(): void {
+    OpenAICompatibleProvider.lastCallAt = Date.now();
+  }
   protected modelId(item: any) { return item.id ?? item.name ?? ''; }
   protected request(model: string, prompt: string, maxTokens: number, temperature?: number): ProviderRequest {
     const base = this.config.get<string>('OPENROUTER_BASE_URL')!.replace(/\/$/, '');
-    return { url: `${base}/chat/completions`, headers: { Authorization: `Bearer ${this.config.get<string>('OPENROUTER_API_KEY')!}`, 'Content-Type': 'application/json' }, body: { model, messages: [{ role: 'user', content: prompt }], max_tokens: maxTokens, ...(temperature === undefined ? {} : { temperature }) } };
+    return {
+      url: `${base}/chat/completions`,
+      headers: {
+        Authorization: `Bearer ${this.config.get<string>('OPENROUTER_API_KEY')!}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://revhub.vn',
+        'X-Title': 'RevHub AI Advisor',
+      },
+      body: { model, messages: [{ role: 'user', content: prompt }], max_tokens: maxTokens, ...(temperature === undefined ? {} : { temperature }) },
+    };
   }
   protected parse(payload: any): LlmResult {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid OpenAI-compatible response');
-    return { text: String(payload.choices?.[0]?.message?.content ?? ''), usage: { inputTokens: payload.usage?.prompt_tokens, outputTokens: payload.usage?.completion_tokens } };
+    if (payload.error) {
+      const errMsg = typeof payload.error === 'string'
+        ? payload.error
+        : payload.error?.message || 'OpenRouter returned an error payload';
+      const code = typeof payload.error?.code === 'number' ? payload.error.code : 502;
+      const rateLimited = /rate\s*limit|between\s*messages|too\s*many\s*requests|cooldown|quota/i.test(
+        typeof payload.error === 'string' ? payload.error : JSON.stringify(payload.error),
+      );
+      throw Object.assign(new Error(errMsg), {
+        status: code,
+        ...(rateLimited ? { rateLimited: true, retryAfterMs: parseRetryDelayMs(errMsg) ?? 7500 } : {}),
+      });
+    }
+    const text = String(payload.choices?.[0]?.message?.content ?? '').trim();
+    if (!text) {
+      throw Object.assign(new Error('OpenRouter returned empty completion'), { emptyCompletion: true });
+    }
+    return { text, usage: { inputTokens: payload.usage?.prompt_tokens, outputTokens: payload.usage?.completion_tokens } };
   }
   protected modelsRequest(): ModelsRequest { const base = this.config.get<string>('OPENROUTER_BASE_URL')!.replace(/\/$/, ''); return { url: `${base}/models`, headers: { Authorization: `Bearer ${this.config.get<string>('OPENROUTER_API_KEY')!}` } }; }
 }

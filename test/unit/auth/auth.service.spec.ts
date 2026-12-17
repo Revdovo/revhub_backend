@@ -1,175 +1,138 @@
-import { BadRequestException, HttpException, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, HttpException, UnauthorizedException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { AuthService } from '../../../src/auth/auth.service';
 import type { SupabaseService } from '../../../src/common/supabase/supabase.service';
 
-describe('AuthService', () => {
-  const makeJwt = (payload: Record<string, unknown>) => {
-    const header = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
-    const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    return `${header}.${body}.sig`;
-  };
+const makeRecoveryJwt = (payload: Record<string, unknown>) => {
+  const hdr = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `Bearer ${hdr}.${body}.sig`;
+};
 
-  const setup = () => {
+describe('AuthService', () => {
+  const makeService = () => {
     const authClient = {
       auth: {
-        signUp: jest.fn(),
-        signInWithPassword: jest.fn(),
-        refreshSession: jest.fn(),
-        resetPasswordForEmail: jest.fn(),
+        resetPasswordForEmail: jest.fn().mockResolvedValue({ error: null }),
+        signInWithPassword: jest.fn().mockResolvedValue({ data: { user: { id: 'u1' }, session: { access_token: 'tok' } }, error: null }),
+        signUp: jest.fn().mockResolvedValue({ data: { user: { id: 'u2' }, session: null }, error: null }),
       },
-    };
-    const maybeSingle = jest.fn();
+    } as unknown as SupabaseClient;
+
     const supabase = {
       client: {
         auth: {
-          admin: {
-            updateUserById: jest.fn(),
-            getUserById: jest.fn(),
-            signOut: jest.fn(),
-          },
+          admin: { updateUserById: jest.fn().mockResolvedValue({ error: null }) },
         },
         from: jest.fn().mockReturnValue({
-          select: () => ({ eq: () => ({ is: () => ({ maybeSingle }) }) }),
+          select: () => ({ eq: () => ({ is: () => ({ maybeSingle: jest.fn().mockResolvedValue({ data: { id: 'u1', role: 'CUSTOMER' }, error: null }) }) }) }),
         }),
       },
     } as unknown as SupabaseService;
-    const config = {
-      get: jest.fn().mockReturnValue('https://revhub.example.com'),
-    } as unknown as ConfigService;
 
-    const service = new AuthService(supabase, () => authClient as unknown as SupabaseClient, config);
-    return { service, authClient, supabase, maybeSingle };
+    const config = { get: jest.fn().mockReturnValue('https://revhub.vn'), getOrThrow: jest.fn().mockReturnValue('https://revhub.vn') } as unknown as ConfigService;
+    return { svc: new AuthService(supabase, () => authClient, config), authClient, supabase };
   };
 
-  it('signs up a new customer and normalizes email', async () => {
-    // Arrange
-    const { service, authClient } = setup();
-    authClient.auth.signUp.mockResolvedValue({
-      data: { user: { id: 'u-1', email: 'alice@example.com' }, session: null },
-      error: null,
-    });
-
-    // Act
-    const result = await service.signUp({
-      email: '  ALICE@Example.com ',
-      password: 'Password123!',
-      fullName: 'Alice Nguyen',
-      phone: '0901234567',
-    });
-
-    // Assert
-    expect(result.user).toEqual({ id: 'u-1', email: 'alice@example.com', role: 'CUSTOMER' });
-    expect(result.needsEmailConfirmation).toBe(true);
+  it('accepts password reset requests uniformly even if email client throws', async () => {
+    const { svc, authClient } = makeService();
+    (authClient.auth.resetPasswordForEmail as jest.Mock).mockRejectedValueOnce(new Error('smtp fail'));
+    await expect(svc.requestPasswordReset(' User@Example.com ')).resolves.toEqual({ accepted: true });
   });
 
-  it('signs in a user with active profile and rejects invalid credentials or missing profile', async () => {
-    // Arrange
-    const { service, authClient, maybeSingle } = setup();
-    authClient.auth.signInWithPassword.mockResolvedValueOnce({
-      data: { user: { id: 'u-1', email: 'a@b.com' }, session: { access_token: 'tok' } },
-      error: null,
-    });
-    maybeSingle.mockResolvedValueOnce({ data: { role: 'CUSTOMER', full_name: 'Alice', phone: '090' }, error: null });
-
-    // Act
-    const ok = await service.signIn({ email: 'a@b.com', password: 'Password123!' });
-
-    // Assert
-    expect(ok.user.role).toBe('CUSTOMER');
-    expect(ok.session.access_token).toBe('tok');
-
-    // Invalid credentials
-    authClient.auth.signInWithPassword.mockResolvedValueOnce({ data: { user: null, session: null }, error: { message: 'bad' } });
-    await expect(service.signIn({ email: 'a@b.com', password: 'wrong' })).rejects.toThrow(UnauthorizedException);
-
-    // Missing profile
-    authClient.auth.signInWithPassword.mockResolvedValueOnce({
-      data: { user: { id: 'u-2', email: 'x@b.com' }, session: { access_token: 'tok' } },
-      error: null,
-    });
-    maybeSingle.mockResolvedValueOnce({ data: null, error: null });
-    await expect(service.signIn({ email: 'x@b.com', password: 'Password123!' })).rejects.toThrow(UnauthorizedException);
-  });
-
-  it('enforces recovery JWT claim on completePasswordReset', async () => {
-    // Arrange
-    const { service, supabase } = setup();
-    const normalToken = `Bearer ${makeJwt({ amr: [{ method: 'password' }] })}`;
-    const recoveryToken = `Bearer ${makeJwt({ amr: [{ method: 'recovery' }] })}`;
-    (supabase.client.auth.admin.updateUserById as jest.Mock).mockResolvedValue({ error: null });
-
-    // Act & Assert
-    await expect(
-      service.completePasswordReset('NewPassword123!', { userId: 'u-1', role: 'CUSTOMER' }, normalToken),
-    ).rejects.toThrow(UnauthorizedException);
-
-    await expect(
-      service.completePasswordReset('short', { userId: 'u-1', role: 'CUSTOMER' }, recoveryToken),
-    ).rejects.toThrow(BadRequestException);
-
-    const res = await service.completePasswordReset('NewPassword123!', { userId: 'u-1', role: 'CUSTOMER' }, recoveryToken);
-    expect(res).toEqual({ updated: true });
-  });
-
-  it('verifies current password before updating in changePassword', async () => {
-    // Arrange
-    const { service, authClient, supabase } = setup();
-    (supabase.client.auth.admin.getUserById as jest.Mock).mockResolvedValue({
-      data: { user: { email: 'alice@example.com' } },
-      error: null,
-    });
-    authClient.auth.signInWithPassword.mockResolvedValueOnce({ error: null });
-    (supabase.client.auth.admin.updateUserById as jest.Mock).mockResolvedValue({ error: null });
-
-    // Act
-    const result = await service.changePassword('OldPass123!', 'NewPass123!', { userId: 'u-1', role: 'CUSTOMER' });
-
-    // Assert
-    expect(result).toEqual({ updated: true });
-
-    // Wrong current password
-    authClient.auth.signInWithPassword.mockResolvedValueOnce({ error: { message: 'invalid' } });
-    await expect(
-      service.changePassword('WrongPass', 'NewPass123!', { userId: 'u-1', role: 'CUSTOMER' }),
-    ).rejects.toThrow(UnauthorizedException);
-  });
-
-  it('handles refresh, signOut, me, and uniform password reset with rate limiting', async () => {
-    // Arrange
-    const { service, authClient, supabase, maybeSingle } = setup();
-    authClient.auth.refreshSession.mockResolvedValueOnce({ data: { session: { access_token: 'new-tok' } }, error: null });
-    (supabase.client.auth.admin.signOut as jest.Mock).mockResolvedValueOnce({ error: null });
-    (supabase.client.auth.admin.getUserById as jest.Mock).mockResolvedValueOnce({
-      data: { user: { email: 'alice@example.com' } },
-      error: null,
-    });
-    maybeSingle.mockResolvedValueOnce({ data: { id: 'u-1', role: 'CUSTOMER', full_name: 'Alice' }, error: null });
-
-    // Act
-    const refreshed = await service.refresh('ref-tok');
-    const signedOut = await service.signOut('Bearer tok-123');
-    const me = await service.me({ userId: 'u-1', role: 'CUSTOMER' });
-
-    // Assert
-    expect(refreshed.session.access_token).toBe('new-tok');
-    expect(signedOut).toEqual({ signedOut: true });
-    expect(me).toMatchObject({ id: 'u-1', email: 'alice@example.com' });
-
-    // Missing token on signOut
-    await expect(service.signOut(undefined)).rejects.toThrow(UnauthorizedException);
-
-    // Missing profile on me
-    (supabase.client.auth.admin.getUserById as jest.Mock).mockResolvedValueOnce({ data: { user: {} }, error: null });
-    maybeSingle.mockResolvedValueOnce({ data: null, error: null });
-    await expect(service.me({ userId: 'missing', role: 'CUSTOMER' })).rejects.toThrow(NotFoundException);
-
-    // Rate limit on requestPasswordReset (>5 calls within window)
-    authClient.auth.resetPasswordForEmail.mockResolvedValue({ error: null });
+  it('rate limits excessive password reset requests for the same email', async () => {
+    const { svc } = makeService();
     for (let i = 0; i < 5; i++) {
-      await expect(service.requestPasswordReset('spam@example.com')).resolves.toEqual({ accepted: true });
+      await svc.requestPasswordReset('spam@revhub.vn');
     }
-    await expect(service.requestPasswordReset('spam@example.com')).rejects.toThrow(HttpException);
+    await expect(svc.requestPasswordReset('spam@revhub.vn')).rejects.toThrow(HttpException);
+  });
+
+  it('rejects completePasswordReset without a recovery JWT', async () => {
+    const { svc } = makeService();
+    await expect(
+      svc.completePasswordReset('NewPassword1!', { userId: 'u1', role: 'CUSTOMER' }, makeRecoveryJwt({ amr: [{ method: 'pwd' }] })),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('rejects completePasswordReset when password length < 8', async () => {
+    const { svc } = makeService();
+    await expect(
+      svc.completePasswordReset('short', { userId: 'u1', role: 'CUSTOMER' }, makeRecoveryJwt({ type: 'recovery' })),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('updates password when recovery JWT and password length are valid', async () => {
+    const { svc, supabase } = makeService();
+    const res = await svc.completePasswordReset(
+      'StrongPass123!',
+      { userId: 'u1', role: 'CUSTOMER' },
+      makeRecoveryJwt({ amr: [{ method: 'recovery' }] }),
+    );
+    expect(res).toEqual({ updated: true });
+    expect(supabase.client.auth.admin.updateUserById).toHaveBeenCalledWith('u1', { password: 'StrongPass123!' });
+  });
+
+  it('throws UnauthorizedException if admin.updateUserById returns an error', async () => {
+    const { svc, supabase } = makeService();
+    (supabase.client.auth.admin.updateUserById as jest.Mock).mockResolvedValueOnce({ error: { message: 'expired' } });
+    await expect(
+      svc.completePasswordReset('StrongPass123!', { userId: 'u1', role: 'CUSTOMER' }, makeRecoveryJwt({ type: 'recovery' })),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('changes password when current password matches and rejects bad lengths or mismatches', async () => {
+    const { svc, authClient, supabase } = makeService();
+    await expect(svc.changePassword('old', 'short', { userId: 'u1', role: 'CUSTOMER' })).rejects.toThrow(BadRequestException);
+
+    supabase.client.auth.admin.getUserById = jest.fn().mockResolvedValueOnce({ data: { user: null }, error: null });
+    await expect(svc.changePassword('old', 'ValidPass123!', { userId: 'u1', role: 'CUSTOMER' })).rejects.toThrow(BadRequestException);
+
+    supabase.client.auth.admin.getUserById = jest.fn().mockResolvedValue({ data: { user: { id: 'u1', email: 'u@revhub.vn' } }, error: null });
+    (authClient.auth.signInWithPassword as jest.Mock).mockResolvedValueOnce({ error: { message: 'wrong' } });
+    await expect(svc.changePassword('wrong', 'ValidPass123!', { userId: 'u1', role: 'CUSTOMER' })).rejects.toThrow(BadRequestException);
+
+    (supabase.client.auth.admin.updateUserById as jest.Mock).mockResolvedValueOnce({ error: { message: 'fail' } });
+    await expect(svc.changePassword('old', 'ValidPass123!', { userId: 'u1', role: 'CUSTOMER' })).rejects.toThrow(BadRequestException);
+
+    await expect(svc.changePassword('old', 'ValidPass123!', { userId: 'u1', role: 'CUSTOMER' })).resolves.toEqual({ updated: true });
+  });
+
+  it('handles signUp success and error paths', async () => {
+    const { svc, authClient } = makeService();
+    await expect(svc.signUp({ email: 'New@RevHub.vn ', password: 'Password1!', fullName: 'Nguyen A', phone: '0901234567' })).resolves.toEqual({
+      user: { id: 'u2', email: undefined, role: 'CUSTOMER' },
+      session: null,
+      needsEmailConfirmation: true,
+    });
+    (authClient.auth.signUp as jest.Mock).mockResolvedValueOnce({ data: { user: null, session: null }, error: { message: 'exists' } });
+    await expect(svc.signUp({ email: 'dup@revhub.vn', password: 'Password1!', fullName: 'A', phone: '090' })).rejects.toThrow(BadRequestException);
+  });
+
+  it('handles signIn, refresh, signOut and me profile lookups', async () => {
+    const { svc, authClient, supabase } = makeService();
+    const res = await svc.signIn({ email: ' User@RevHub.vn ', password: 'Password1!' });
+    expect(res.user).toEqual({ id: 'u1', email: undefined, role: 'CUSTOMER' });
+
+    (authClient.auth.signInWithPassword as jest.Mock).mockResolvedValueOnce({ data: { user: null, session: null }, error: { message: 'bad' } });
+    await expect(svc.signIn({ email: 'bad@revhub.vn', password: 'x' })).rejects.toThrow(UnauthorizedException);
+
+    (supabase.client.from as jest.Mock).mockReturnValueOnce({
+      select: () => ({ eq: () => ({ is: () => ({ maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }) }) }) }),
+    });
+    await expect(svc.signIn({ email: 'noprof@revhub.vn', password: 'x' })).rejects.toThrow(UnauthorizedException);
+
+    authClient.auth.refreshSession = jest.fn().mockResolvedValueOnce({ data: { session: { access_token: 'new' } }, error: null });
+    await expect(svc.refresh('rt-1')).resolves.toEqual({ session: { access_token: 'new' } });
+    authClient.auth.refreshSession = jest.fn().mockResolvedValueOnce({ data: { session: null }, error: { message: 'expired' } });
+    await expect(svc.refresh('rt-bad')).rejects.toThrow(UnauthorizedException);
+
+    await expect(svc.signOut('Invalid')).rejects.toThrow(UnauthorizedException);
+    supabase.client.auth.admin.signOut = jest.fn().mockResolvedValueOnce({ error: null });
+    await expect(svc.signOut('Bearer tok123')).resolves.toEqual({ signedOut: true });
+
+    supabase.client.auth.admin.getUserById = jest.fn().mockResolvedValueOnce({ data: { user: { email: 'u@revhub.vn' } }, error: null });
+    await expect(svc.me({ userId: 'u1', role: 'CUSTOMER' })).resolves.toEqual({ id: 'u1', role: 'CUSTOMER', email: 'u@revhub.vn' });
   });
 });

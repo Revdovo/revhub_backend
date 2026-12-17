@@ -68,7 +68,6 @@ export class ChatbotAdminController {
     }
   }
   @Put() async update(@Body() body: UpdateSettingsDto, @CurrentUser() user: RequestPrincipal) {
-    this.limitModelCalls(user.userId);
     if (body.fallbackProvider !== undefined && body.fallbackModelId !== undefined && !!body.fallbackProvider !== !!body.fallbackModelId) throw new BadRequestException('Fallback provider and model must be set together');
     const provider = configuredProvider(body.provider, { mock: this.mock, google: this.google, openrouter: this.openrouter }, this.config);
     if (!provider) throw new HttpException({ code: 'CHATBOT_PROVIDER_NOT_CONFIGURED' }, HttpStatus.BAD_REQUEST);
@@ -123,7 +122,7 @@ export class ChatbotAdminController {
   }
   private limitModelCalls(userId: string) {
     const now = Date.now(); const entry = this.modelCalls.get(userId);
-    if (entry && now - entry.startedAt < 60_000) { if (entry.count >= 10) throw new HttpException('Too many model requests', HttpStatus.TOO_MANY_REQUESTS); entry.count++; }
+    if (entry && now - entry.startedAt < 60_000) { if (entry.count >= 40) throw new HttpException('Too many model requests', HttpStatus.TOO_MANY_REQUESTS); entry.count++; }
     else { if (this.modelCalls.size >= 1000) for (const [id, value] of this.modelCalls) if (now - value.startedAt >= 60_000) this.modelCalls.delete(id); if (this.modelCalls.size >= 1000) throw new HttpException('Too many model requests', HttpStatus.TOO_MANY_REQUESTS); this.modelCalls.set(userId, { startedAt: now, count: 1 }); }
   }
   private async providerModels(name: string, provider: LlmProvider) {

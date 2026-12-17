@@ -26,7 +26,14 @@ const chatbotProviderMessages: Record<string, string> = {
   NETWORK: 'Backend không kết nối được proxy. Kiểm tra DNS, TLS và kết nối mạng từ máy chạy backend.',
   RESPONSE: 'Proxy trả phản hồi không đúng định dạng OpenAI-compatible. Kiểm tra endpoint /models và JSON { data: [...] }.',
 };
-const knownFields = ['fullName', 'phone', 'email', 'password', 'customerName', 'customerPhone', 'durationHours', 'additionalHours', 'variantId', 'productModelId', 'rating', 'comment', 'language', 'status', 'reason', 'page', 'pageSize', 'q', 'brand', 'category', 'sort', 'minPrice', 'maxPrice', 'modelId', 'vin', 'color', 'files'];
+const knownFields = [
+  'fullName', 'phone', 'email', 'password', 'customerName', 'customerPhone', 'durationHours', 'additionalHours',
+  'variantId', 'productModelId', 'rating', 'comment', 'language', 'status', 'reason', 'page', 'pageSize', 'q',
+  'brand', 'category', 'sort', 'minPrice', 'maxPrice', 'modelId', 'vin', 'color', 'files',
+  'identityNumber', 'province', 'orderId', 'decision', 'requestedValue', 'leadId', 'vehicleId',
+  'replacementSellerId', 'checkoutHoldMinutes', 'reservationHoldHours', 'minDepositAmount', 'avgGasPricePerLiter',
+  'temperature', 'maxOutputTokens',
+];
 
 @Catch()
 export class ApiExceptionFilter implements ExceptionFilter {
@@ -71,6 +78,9 @@ export class ApiExceptionFilter implements ExceptionFilter {
             if (fieldMessages.length) fieldErrors[field] = fieldMessages;
           }
           if (!Object.keys(fieldErrors).length) fieldErrors.request = ['One or more request fields are invalid.'];
+          if (typeof bodyMessage === 'string' && bodyMessage.trim().length > 0 && bodyMessage.trim().length <= 200) {
+            result.message = bodyMessage.trim();
+          }
         }
         result.fieldErrors = fieldErrors;
       }

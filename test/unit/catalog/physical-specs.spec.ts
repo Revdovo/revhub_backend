@@ -1,50 +1,74 @@
 import { isSellableByPhysicalSpecs, missingPhysicalSpecs } from '../../../src/catalog/physical-specs';
 
-describe('Physical Specs Completeness (missingPhysicalSpecs & isSellableByPhysicalSpecs)', () => {
-  const fullSpecs = {
-    curbWeightKg: 115,
-    lengthMm: 1887,
-    widthMm: 687,
-    heightMm: 1092,
-    wheelbaseMm: 1286,
-    seatHeightMm: 775,
-    groundClearanceMm: 141,
-    fuelTankL: 4.4,
-    frontTire: '80/90-14',
-    rearTire: '90/90-14',
-  };
+const fullPetrolSpecs = {
+  curbWeightKg: 94,
+  lengthMm: 1871,
+  widthMm: 686,
+  heightMm: 1101,
+  wheelbaseMm: 1255,
+  seatHeightMm: 785,
+  groundClearanceMm: 130,
+  fuelTankL: 4.9,
+  frontTire: '80/90-16',
+  rearTire: '90/90-14',
+};
 
-  it('returns empty missing list for a complete petrol scooter', () => {
-    // Arrange & Act
-    const missing = missingPhysicalSpecs(fullSpecs, 'SCOOTER');
-
-    // Assert
-    expect(missing).toEqual([]);
-    expect(isSellableByPhysicalSpecs(fullSpecs, 'SCOOTER')).toBe(true);
+describe('physical-specs', () => {
+  it('returns empty missing list when all petrol specs are present', () => {
+    expect(missingPhysicalSpecs(fullPetrolSpecs, 'SCOOTER')).toEqual([]);
+    expect(isSellableByPhysicalSpecs(fullPetrolSpecs, 'SCOOTER')).toBe(true);
   });
 
-  it('exempts fuelTankL for ELECTRIC models and accepts wetWeightKg alias', () => {
-    // Arrange
-    const electricSpecs = { ...fullSpecs, curbWeightKg: undefined, wetWeightKg: 112, fuelTankL: undefined };
+  it('accepts wetWeightKg as fallback for curbWeightKg', () => {
+    const { curbWeightKg: _, ...rest } = fullPetrolSpecs;
+    expect(missingPhysicalSpecs({ ...rest, wetWeightKg: 98 }, 'UNDERBONE')).toEqual([]);
+  });
 
-    // Act
-    const missing = missingPhysicalSpecs(electricSpecs, 'ELECTRIC');
-
-    // Assert
-    expect(missing).toEqual([]);
+  it('does not require fuelTankL for ELECTRIC category', () => {
+    const { fuelTankL: _, ...electricSpecs } = fullPetrolSpecs;
+    expect(missingPhysicalSpecs(electricSpecs, 'ELECTRIC')).toEqual([]);
     expect(isSellableByPhysicalSpecs(electricSpecs, 'ELECTRIC')).toBe(true);
   });
 
-  it('marks model as non-sellable when more than 2 physical specs are missing', () => {
-    // Arrange
-    const partialSpecs = { seatHeightMm: 780, curbWeightKg: 110 };
+  it('requires fuelTankL for petrol categories (SCOOTER, UNDERBONE, MANUAL)', () => {
+    const { fuelTankL: _, ...noTank } = fullPetrolSpecs;
+    expect(missingPhysicalSpecs(noTank, 'MANUAL')).toContain('fuelTankL');
+  });
 
-    // Act
-    const missing = missingPhysicalSpecs(partialSpecs, 'MANUAL');
+  it('treats whitespace-only strings and null/undefined as missing', () => {
+    expect(missingPhysicalSpecs({ ...fullPetrolSpecs, frontTire: '   ', rearTire: null }, 'SCOOTER')).toEqual([
+      'frontTire',
+      'rearTire',
+    ]);
+  });
 
-    // Assert
-    expect(missing.length).toBe(8);
-    expect(isSellableByPhysicalSpecs(partialSpecs, 'MANUAL')).toBe(false);
+  it('allows sellable when missing <= 2 specs', () => {
+    const { frontTire: _, rearTire: __, ...missingTwo } = fullPetrolSpecs;
+    expect(isSellableByPhysicalSpecs(missingTwo, 'SCOOTER')).toBe(true);
+  });
+
+  it('marks unsellable when missing > 2 specs or specs is null/undefined', () => {
+    const { frontTire: _, rearTire: __, wheelbaseMm: ___, ...missingThree } = fullPetrolSpecs;
+    expect(isSellableByPhysicalSpecs(missingThree, 'SCOOTER')).toBe(false);
     expect(isSellableByPhysicalSpecs(null, 'SCOOTER')).toBe(false);
+    expect(isSellableByPhysicalSpecs(undefined, 'ELECTRIC')).toBe(false);
+  });
+
+  it.each([
+    'curbWeightKg',
+    'lengthMm',
+    'widthMm',
+    'heightMm',
+    'wheelbaseMm',
+    'seatHeightMm',
+    'groundClearanceMm',
+    'fuelTankL',
+    'frontTire',
+    'rearTire',
+  ])('detects missing field %s on petrol vehicle', (field) => {
+    const copy: Record<string, unknown> = { ...fullPetrolSpecs };
+    delete copy[field];
+    expect(missingPhysicalSpecs(copy, 'SCOOTER')).toEqual([field]);
+    expect(isSellableByPhysicalSpecs(copy, 'SCOOTER')).toBe(true);
   });
 });

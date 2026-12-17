@@ -1,49 +1,64 @@
-import type { ConfigService } from '@nestjs/config';
+import { ConfigService } from '@nestjs/config';
 import { LlmQuotaService } from '../../../src/chatbot/llm-quota.service';
 
 describe('LlmQuotaService', () => {
-  const createService = (dailyCap = 2) => {
-    const config = {
-      get: jest.fn((key: string, fallback: unknown) => (key === 'LLM_DAILY_REQUEST_CAP' ? dailyCap : fallback)),
-    } as unknown as ConfigService;
-    return new LlmQuotaService(config);
-  };
+  const makeQuota = (cap = 3) =>
+    new LlmQuotaService({ get: jest.fn((_k: string, def?: number) => cap ?? def) } as unknown as ConfigService);
 
-  it('enforces daily request cap and tracks used count', () => {
-    // Arrange
-    const service = createService(2);
-
-    // Act & Assert
-    expect(service.cap()).toBe(2);
-    expect(service.used()).toBe(0);
-    expect(service.consume()).toBe(true);
-    expect(service.consume()).toBe(true);
-    expect(service.consume()).toBe(false);
-    expect(service.used()).toBe(2);
+  it('tracks daily request consumption up to configured cap', () => {
+    const quota = makeQuota(2);
+    expect(quota.cap()).toBe(2);
+    expect(quota.used()).toBe(0);
+    expect(quota.consume()).toBe(true);
+    expect(quota.consume()).toBe(true);
+    expect(quota.consume()).toBe(false);
+    expect(quota.used()).toBe(2);
   });
 
-  it('opens circuit breaker on quota, auth/model, or 3 consecutive upstream failures and resets on success', () => {
-    // Arrange
-    const service = createService(10);
+  it('opens 15-minute circuit immediately on auth or model errors', () => {
+    const quota = makeQuota(10);
+    quota.recordFailure('openrouter', 'auth');
+    expect(quota.canCall('openrouter')).toBe(false);
 
-    // Act & Assert: 3 transient failures trip circuit
-    expect(service.canCall('openrouter')).toBe(true);
-    service.recordFailure('openrouter', 'upstream');
-    service.recordFailure('openrouter', 'upstream');
-    expect(service.canCall('openrouter')).toBe(true);
-    service.recordFailure('openrouter', 'upstream');
-    expect(service.canCall('openrouter')).toBe(false);
+    quota.recordFailure('google', 'model');
+    expect(quota.canCall('google')).toBe(false);
+  });
 
-    // Recovery on success
-    service.recordSuccess('openrouter');
-    expect(service.canCall('openrouter')).toBe(true);
+  it('locks provider for the current daily window on quota (429) errors', () => {
+    const quota = makeQuota(10);
+    quota.recordFailure('openrouter', 'quota');
+    expect(quota.canCall('openrouter')).toBe(false);
+  });
 
-    // Auth failure opens immediately
-    service.recordFailure('google', 'auth');
-    expect(service.canCall('google')).toBe(false);
+  it('opens short 60s circuit only after 3 temporary/unknown failures within 60s', () => {
+    const quota = makeQuota(10);
+    quota.recordFailure('openrouter', 'temporary');
+    quota.recordFailure('openrouter', 'temporary');
+    expect(quota.canCall('openrouter')).toBe(true);
 
-    // Quota failure locks for current day window
-    service.recordFailure('proxy', 'quota');
-    expect(service.canCall('proxy')).toBe(false);
+    quota.recordFailure('openrouter', 'temporary');
+    expect(quota.canCall('openrouter')).toBe(false);
+  });
+
+  it('resets circuit state on recordSuccess', () => {
+    const quota = makeQuota(10);
+    quota.recordFailure('openrouter', 'auth');
+    expect(quota.canCall('openrouter')).toBe(false);
+    quota.recordSuccess('openrouter');
+    expect(quota.canCall('openrouter')).toBe(true);
+  });
+
+  it('clears expired openUntil circuit automatically when checked later', () => {
+    const quota = makeQuota(10);
+    const nowSpy = jest.spyOn(Date, 'now');
+    nowSpy.mockReturnValue(1_000_000);
+    quota.recordFailure('openrouter', 'temporary');
+    quota.recordFailure('openrouter', 'temporary');
+    quota.recordFailure('openrouter', 'temporary');
+    expect(quota.canCall('openrouter')).toBe(false);
+
+    nowSpy.mockReturnValue(1_000_000 + 61_000);
+    expect(quota.canCall('openrouter')).toBe(true);
+    nowSpy.mockRestore();
   });
 });

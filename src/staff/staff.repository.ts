@@ -45,32 +45,93 @@ export class StaffRepository {
   }
 
   async productList(query?: string) {
-    let request = this.supabase.client.from('product_models').select('id,slug,name,name_en,brand,category,category_en,base_price,specs,description,description_en,highlight_reason,highlight_reason_en,model_year,is_active,is_new_arrival,is_best_seller,rating,reviews_count,product_variants(id,color),product_images(id,source_url,storage_path,alt_text,sort_order)', { count: 'exact' }).is('deleted_at', null);
+    let request = this.supabase.client.from('product_models').select('id,slug,name,name_en,brand,category,category_en,base_price,specs,description,description_en,highlight_reason,highlight_reason_en,model_year,is_active,is_new_arrival,is_best_seller,rating,reviews_count,product_variants(id,color,individual_vehicles(status,deleted_at)),product_images(id,source_url,storage_path,alt_text,sort_order)', { count: 'exact' }).is('deleted_at', null);
     if (query) {
-      const term = query.trim().replace(/[%_,().]/g, '');
+      const term = query.trim().replace(/[%_*,().]/g, '');
       if (term) request = request.or(`name.ilike.%${term}%,name_en.ilike.%${term}%,slug.ilike.%${term}%`);
     }
     const { data, error } = await request.order('name');
     if (error) throw error;
-    return (data ?? []).map((product) => ({
-      ...product,
-      product_images: (product.product_images ?? []).map((image) => ({ ...image, source_url: productImageUrl(this.supabase, image) })),
-    }));
+    return (data ?? []).map((product) => {
+      const vehicles = (product.product_variants ?? []).flatMap((v: { individual_vehicles?: Array<{ status?: string; deleted_at?: string | null }> }) =>
+        (v.individual_vehicles ?? []).filter((iv) => !iv.deleted_at),
+      );
+      return {
+        ...product,
+        availability: {
+          available: vehicles.filter((iv) => iv.status === 'AVAILABLE').length,
+          reserved: vehicles.filter((iv) => iv.status === 'RESERVED').length,
+        },
+        product_variants: (product.product_variants ?? []).map((v: { id: string; color: string }) => ({ id: v.id, color: v.color })),
+        product_images: (product.product_images ?? []).map((image) => ({ ...image, source_url: productImageUrl(this.supabase, image) })),
+      };
+    });
   }
   async product(id: string) {
-    const { data, error } = await this.supabase.client.from('product_models').select('id,slug,name,name_en,brand,category,category_en,base_price,specs,description,description_en,highlight_reason,highlight_reason_en,model_year,is_active,is_new_arrival,is_best_seller,rating,reviews_count,product_variants(id,color),product_images(id,source_url,storage_path,alt_text,sort_order)').eq('id', id).is('deleted_at', null).maybeSingle();
+    const { data, error } = await this.supabase.client.from('product_models').select('id,slug,name,name_en,brand,category,category_en,base_price,specs,description,description_en,highlight_reason,highlight_reason_en,model_year,is_active,is_new_arrival,is_best_seller,rating,reviews_count,product_variants(id,color,individual_vehicles(status,deleted_at)),product_images(id,source_url,storage_path,alt_text,sort_order)').eq('id', id).is('deleted_at', null).maybeSingle();
     if (error) throw error;
     if (!data) return data;
+    const vehicles = (data.product_variants ?? []).flatMap((v: { individual_vehicles?: Array<{ status?: string; deleted_at?: string | null }> }) =>
+      (v.individual_vehicles ?? []).filter((iv) => !iv.deleted_at),
+    );
     return {
       ...data,
+      availability: {
+        available: vehicles.filter((iv) => iv.status === 'AVAILABLE').length,
+        reserved: vehicles.filter((iv) => iv.status === 'RESERVED').length,
+      },
+      product_variants: (data.product_variants ?? []).map((v: { id: string; color: string }) => ({ id: v.id, color: v.color })),
       product_images: (data.product_images ?? []).map((image) => ({ ...image, source_url: productImageUrl(this.supabase, image) })),
     };
   }
-  updateProduct(actorId: string, id: string, patch: Record<string, unknown>) {
-    return this.supabase.client.rpc('revhub_admin_update_product', { p_actor: actorId, p_product_id: id, p_data: patch }).then(({ data, error }) => {
-      if (error) throw error;
-      return data;
+  async updateProduct(actorId: string, id: string, patch: Record<string, unknown>) {
+    const { data, error } = await this.supabase.client.rpc('revhub_admin_update_product', {
+      p_actor: actorId,
+      p_product_id: id,
+      p_data: patch,
     });
+    if (!error) return data;
+    if ((error as { code?: string }).code !== 'PGRST202') throw error;
+
+    const { data: beforeRow, error: fetchError } = await this.supabase.client
+      .from('product_models')
+      .select('*')
+      .eq('id', id)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (fetchError) throw fetchError;
+    if (!beforeRow) throw new NotFoundException('Product not found');
+
+    const updateFields: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (patch.name !== undefined) updateFields.name = patch.name;
+    if (patch.nameEn !== undefined) updateFields.name_en = patch.nameEn;
+    if (patch.basePrice !== undefined) updateFields.base_price = patch.basePrice;
+    if (patch.description !== undefined) updateFields.description = patch.description;
+    if (patch.descriptionEn !== undefined) updateFields.description_en = patch.descriptionEn;
+    if (patch.highlightReason !== undefined) updateFields.highlight_reason = patch.highlightReason;
+    if (patch.highlightReasonEn !== undefined) updateFields.highlight_reason_en = patch.highlightReasonEn;
+    if (patch.specs !== undefined) updateFields.specs = patch.specs;
+    if (patch.isActive !== undefined) updateFields.is_active = patch.isActive;
+    if (patch.isNewArrival !== undefined) updateFields.is_new_arrival = patch.isNewArrival;
+    if (patch.isBestSeller !== undefined) updateFields.is_best_seller = patch.isBestSeller;
+
+    const { data: afterRow, error: updateError } = await this.supabase.client
+      .from('product_models')
+      .update(updateFields)
+      .eq('id', id)
+      .select('*')
+      .single();
+    if (updateError) throw updateError;
+
+    await this.supabase.client.from('audit_logs').insert({
+      actor_id: actorId,
+      action: 'PRODUCT_UPDATED',
+      entity: 'PRODUCT',
+      entity_id: id,
+      before_data: beforeRow,
+      after_data: afterRow,
+    });
+    return afterRow;
   }
   async uploadProductImages(productId: string, files: ProductImageUpload[]) {
     const { data: product, error: productError } = await this.supabase.client.from('product_models').select('id').eq('id', productId).is('deleted_at', null).maybeSingle();
@@ -129,6 +190,31 @@ export class StaffRepository {
       throw error;
     }
   }
+  async deleteProductImage(productId: string, imageId: string) {
+    const { data: image, error: lookupError } = await this.supabase.client
+      .from('product_images')
+      .select('id,storage_path')
+      .eq('id', imageId)
+      .eq('product_model_id', productId)
+      .maybeSingle();
+    if (lookupError) throw lookupError;
+    if (!image) throw new NotFoundException('Product image not found');
+
+    const { error: deleteError } = await this.supabase.client
+      .from('product_images')
+      .delete()
+      .eq('id', imageId)
+      .eq('product_model_id', productId);
+    if (deleteError) throw deleteError;
+
+    if (image.storage_path) {
+      const { error: storageError } = await this.supabase.client.storage.from(PRODUCT_IMAGE_BUCKET).remove([image.storage_path]);
+      if (storageError) {
+        this.logger.warn(`Could not delete storage object for removed product image ${imageId}: ${storageError.message}`);
+      }
+    }
+    return { deleted: true, id: imageId };
+  }
   createVehicle(actorId: string, input: { vin: string; variantId: string }) { return this.mutate(actorId, 'create_vehicle', undefined, input); }
   updateVehicle(actorId: string, id: string, patch: Record<string, unknown>) { return this.mutate(actorId, 'update_vehicle', id, patch); }
   deactivateVehicle(actorId: string, id: string) { return this.mutate(actorId, 'deactivate_vehicle', id); }
@@ -143,7 +229,32 @@ export class StaffRepository {
     if (patch.checkoutHoldMinutes !== undefined) values.checkout_hold_minutes = patch.checkoutHoldMinutes;
     if (patch.minDepositAmount !== undefined) values.min_deposit_amount = patch.minDepositAmount;
     if (patch.avgGasPricePerLiter !== undefined) values.avg_gas_price_per_liter = patch.avgGasPricePerLiter;
-    await this.mutate(actorId, 'update_settings', undefined, values);
+    try {
+      await this.mutate(actorId, 'update_settings', undefined, values);
+    } catch (error) {
+      if ((error as { code?: string }).code !== '42702') throw error;
+      for (const [cfgKey, cfgValue] of Object.entries(values)) {
+        const { data: beforeRow } = await this.supabase.client
+          .from('system_configs')
+          .select('*')
+          .eq('key', cfgKey)
+          .maybeSingle();
+        const { data: afterRow, error: upsertError } = await this.supabase.client
+          .from('system_configs')
+          .upsert({ key: cfgKey, value: cfgValue, updated_by: actorId }, { onConflict: 'key' })
+          .select('*')
+          .single();
+        if (upsertError) throw upsertError;
+        await this.supabase.client.from('audit_logs').insert({
+          actor_id: actorId,
+          action: 'SETTING_UPDATED',
+          entity: 'SETTING',
+          entity_id: null,
+          before_data: beforeRow,
+          after_data: afterRow,
+        });
+      }
+    }
     return this.settings();
   }
 
@@ -152,11 +263,22 @@ export class StaffRepository {
     if (error) throw error;
     const rows = profiles ?? [];
     const sellerIds = rows.filter((profile) => profile.role === 'SELLER').map((profile) => profile.id);
+    const fetchEmailsInBatches = async () => {
+      const entries: Array<readonly [string, string]> = [];
+      for (let i = 0; i < rows.length; i += 10) {
+        const batch = rows.slice(i, i + 10);
+        const resolved = await Promise.all(
+          batch.map(async (profile) => {
+            const { data: authData } = await this.supabase.client.auth.admin.getUserById(profile.id);
+            return [profile.id, authData?.user?.email ?? ''] as const;
+          }),
+        );
+        entries.push(...resolved);
+      }
+      return entries;
+    };
     const [emailEntries, leads] = await Promise.all([
-      Promise.all(rows.map(async (profile) => {
-        const { data: authData } = await this.supabase.client.auth.admin.getUserById(profile.id);
-        return [profile.id, authData?.user?.email ?? ''] as const;
-      })),
+      fetchEmailsInBatches(),
       sellerIds.length
         ? this.supabase.client.from('leads').select('id,owner_seller_id').in('owner_seller_id', sellerIds).then(({ data, error: leadsError }) => {
             if (leadsError) throw leadsError;
@@ -194,7 +316,7 @@ export class StaffRepository {
   async customers(page: number, pageSize: number, queryText?: string) {
     let query = this.supabase.client.from('user_profiles').select('id,role,full_name,phone,created_at', { count: 'exact' }).eq('role','CUSTOMER').is('deleted_at', null);
     if (queryText) {
-      const term = queryText.trim().replace(/[%_,().]/g, '');
+      const term = queryText.trim().replace(/[%_*,().]/g, '');
       if (term) query = query.or(`full_name.ilike.%${term}%,phone.ilike.%${term}%`);
     }
     const from = (page - 1) * pageSize; const { data, error, count } = await query.order('created_at', { ascending: false }).range(from, from + pageSize - 1); if (error) throw error;
@@ -207,10 +329,10 @@ export class StaffRepository {
   }
 
   async leads(user: RequestPrincipal, page: number, pageSize: number, search?: string, status?: string) {
-    let query = this.supabase.client.from('leads').select('id,customer_id,owner_seller_id,name,phone,status,notes,created_at,updated_at', { count: 'exact' });
+    let query = this.supabase.client.from('leads').select('id,customer_id,owner_seller_id,name,phone,status,notes,created_at,updated_at,lead_orders(order_id)', { count: 'exact' });
     if (user.role !== 'ADMIN') query = query.eq('owner_seller_id', user.userId);
     if (search) {
-      const term = search.trim().replace(/[%_,().]/g, '');
+      const term = search.trim().replace(/[%_*,().]/g, '');
       if (term) query = query.or(`name.ilike.%${term}%,phone.ilike.%${term}%`);
     }
     if (status) query = query.eq('status', status);

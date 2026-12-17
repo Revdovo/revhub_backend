@@ -3,6 +3,10 @@ import { IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsStri
 import { Type } from 'class-transformer';
 import { PaginationQueryDto } from '../common/dto/pagination.dto';
 
+export class AdminProductQueryDto {
+  @ApiPropertyOptional({ maxLength: 80 }) @IsOptional() @IsString() @MaxLength(80) q?: string;
+}
+
 export class CustomerQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional({ maxLength: 80 }) @IsOptional() @IsString() @MaxLength(80) q?: string;
 }
@@ -23,7 +27,7 @@ export class TestRideRequestStatusDto {
 export class ProductPatchDto {
   @ApiPropertyOptional({ maxLength: 160 }) @IsOptional() @IsString() @MaxLength(160) name?: string;
   @ApiPropertyOptional({ maxLength: 160 }) @IsOptional() @IsString() @MaxLength(160) nameEn?: string;
-  @ApiPropertyOptional({ minimum: 0 }) @IsOptional() @Type(() => Number) @IsNumber() @Min(0) basePrice?: number;
+  @ApiPropertyOptional({ minimum: 1, maximum: 10_000_000_000 }) @IsOptional() @Type(() => Number) @IsNumber() @Min(1) @Max(10_000_000_000) basePrice?: number;
   @ApiPropertyOptional({ maxLength: 5000 }) @IsOptional() @IsString() @MaxLength(5000) description?: string;
   @ApiPropertyOptional({ maxLength: 5000 }) @IsOptional() @IsString() @MaxLength(5000) descriptionEn?: string;
   @ApiPropertyOptional({ maxLength: 500 }) @IsOptional() @IsString() @MaxLength(500) highlightReason?: string;
@@ -61,7 +65,7 @@ export class ApprovalDecisionDto {
 export class SettingsPatchDto {
   @ApiPropertyOptional({ minimum: 1, maximum: 168 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(168) reservationHoldHours?: number;
   @ApiPropertyOptional({ minimum: 5, maximum: 1440 }) @IsOptional() @Type(() => Number) @IsInt() @Min(5) @Max(1440) checkoutHoldMinutes?: number;
-  @ApiPropertyOptional({ minimum: 1000 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1000) minDepositAmount?: number;
+  @ApiPropertyOptional({ minimum: 1000, maximum: 1_000_000_000 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1000) @Max(1_000_000_000) minDepositAmount?: number;
   @ApiPropertyOptional({ minimum: 0 }) @IsOptional() @Type(() => Number) @IsInt() @Min(0) avgGasPricePerLiter?: number;
 }
 export class StaffCreateDto {

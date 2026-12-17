@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { configuredProvider, type LlmProvider, MockProvider, GoogleGeminiProvider, OpenAICompatibleProvider } from './llm.provider';
+import { configuredProvider, normalizeProviderError, type LlmProvider, MockProvider, GoogleGeminiProvider, OpenAICompatibleProvider } from './llm.provider';
 import { LlmQuotaService } from './llm-quota.service';
 import { CHATBOT_AVAILABLE_TOOLS } from './chatbot-tools.service';
 
@@ -214,17 +214,23 @@ export class ChatbotThinkingService {
     const provider = configuredProvider(providerName, this.providers, this.config);
 
     if (provider && modelId && providerName !== 'mock' && this.quota.canCall(provider.name) && this.quota.consume()) {
-      try {
-        const prompt = this.buildThinkingPrompt(userPrompt, conversationHistory, currentSlots);
-        const result = await provider.generate(modelId, prompt, 600, 0.2);
-        const parsed = this.parseThinkingXml(result.text, userPrompt, currentSlots);
-        if (parsed) {
-          this.quota.recordSuccess(provider.name);
-          return parsed;
+      const candidates =
+        providerName === 'openrouter' && modelId !== 'llama-3.3-70b-instruct:free'
+          ? [modelId, 'llama-3.3-70b-instruct:free']
+          : [modelId];
+      for (const candidateModel of candidates) {
+        try {
+          const prompt = this.buildThinkingPrompt(userPrompt, conversationHistory, currentSlots);
+          const result = await provider.generate(candidateModel, prompt, 1500, 0.2);
+          const parsed = this.parseThinkingXml(result.text, userPrompt, currentSlots);
+          if (parsed) {
+            this.quota.recordSuccess(provider.name);
+            return parsed;
+          }
+        } catch (error) {
+          this.logger.warn(`Thinking LLM call failed (${provider.name}/${candidateModel}): status=${(error as { status?: number })?.status ?? 'n/a'} message=${error instanceof Error ? error.message : String(error)}`);
+          this.quota.recordFailure(provider.name, normalizeProviderError(error));
         }
-      } catch (error) {
-        this.logger.warn(`Thinking LLM call failed (${provider.name}/${modelId}): status=${(error as { status?: number })?.status ?? 'n/a'} message=${error instanceof Error ? error.message : String(error)}`);
-        this.quota.recordFailure(provider.name, 'unknown');
       }
     }
 
@@ -394,7 +400,7 @@ TRẢ VỀ ĐÚNG ĐỊNH DẠNG XML:
     }
 
     // 2. Human Handoff
-    if (/gặp nhân viên|người thật|tư vấn viên|hotline|trả góp|lãi suất|hợp đồng|thủ tục vay|chi phí lăn bánh/i.test(prompt)) {
+    if (/gặp nhân viên|chuyên viên|người thật|tư vấn viên|gặp tư vấn|hỗ trợ trực tiếp|nói chuyện với nhân viên|liên hệ nhân viên|hotline|trả góp|lãi suất|hợp đồng|thủ tục vay|chi phí lăn bánh/i.test(prompt)) {
       return {
         intent: 'REQUEST_HUMAN_HANDOFF',
         safetyCheck: 'PASSED',

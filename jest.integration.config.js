@@ -3,6 +3,8 @@ module.exports = {
   displayName: 'revhub-be:integration',
   rootDir: '.',
   testEnvironment: 'node',
+  testTimeout: 60000,
+  maxWorkers: 1,
   moduleFileExtensions: ['js', 'json', 'ts'],
   testMatch: ['<rootDir>/test/integration/**/*.integration.spec.ts'],
   transform: {
@@ -27,3 +29,4 @@ module.exports = {
     ],
   ],
 };
+

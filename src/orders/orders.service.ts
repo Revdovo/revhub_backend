@@ -4,6 +4,7 @@ import { orderProductImageUrls } from '../common/supabase/product-image';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
 import { PaymentsService } from '../payments/payments.service';
 import { isSellableByPhysicalSpecs } from '../catalog/physical-specs';
+import { getProvinceFeeZone } from './vietnam-provinces';
 
 @Injectable()
 export class OrdersService {
@@ -57,18 +58,9 @@ export class OrdersService {
     const hasImage = (model.product_images ?? []).some((image: { source_url?: string | null; storage_path?: string | null }) => Boolean(image.source_url || image.storage_path));
     if (!hasImage || !color || /^(unknown|n\/?a|none|tbd|màu khác|không rõ|chưa xác định)$/i.test(color) || !isSellableByPhysicalSpecs(model.specs, model.category)) throw new NotFoundException('Product variant is not available for checkout');
     const basePrice = Number(model.base_price);
-    const normalizedProvince = (checkout.province ?? '')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/đ/g, 'd')
-      .replace(/Đ/g, 'd')
-      .toLowerCase();
-    const majorCity = normalizedProvince.includes('ho chi minh')
-      || normalizedProvince.includes('hcm')
-      || normalizedProvince.includes('ha noi')
-      || normalizedProvince === 'hn';
-    const registration = Math.round(basePrice * (majorCity ? 0.05 : 0.02));
-    const licensePlate = majorCity ? (basePrice > 40_000_000 ? 2_000_000 : basePrice >= 15_000_000 ? 1_000_000 : 500_000) : 500_000;
+    const { isZoneOne, isHighRegistrationArea } = getProvinceFeeZone(checkout.province ?? '');
+    const registration = Math.round(basePrice * (isHighRegistrationArea ? 0.05 : 0.02));
+    const licensePlate = isZoneOne ? (basePrice > 40_000_000 ? 4_000_000 : basePrice > 15_000_000 ? 2_000_000 : 1_000_000) : 150_000;
     const fees = { registration, licensePlate, insurance: 66_000, service: checkout.paperworkPackage === 'FULL' ? 1_500_000 : 0, delivery: 0 };
     if (deposit > basePrice + Object.values(fees).reduce((sum, fee) => sum + fee, 0)) throw new BadRequestException('Configured deposit exceeds the order total');
     const { data, error } = await this.supabase.client.rpc('create_order', {
@@ -114,8 +106,20 @@ export class OrdersService {
 
   async scheduleAppointment(orderId: string, startsAt: string, user: RequestPrincipal) {
     const timestamp = new Date(startsAt);
-    if (Number.isNaN(timestamp.valueOf())) throw new Error('Appointment date is invalid');
+    if (Number.isNaN(timestamp.valueOf())) throw new BadRequestException('Appointment date is invalid');
     const { data, error } = await this.supabase.client.rpc('schedule_order_appointment', { p_order_id: orderId, p_buyer_id: user.userId, p_starts_at: timestamp.toISOString() });
+    if (error) throw error;
+    return data;
+  }
+
+  async staffScheduleAppointment(orderId: string, startsAt: string, user: RequestPrincipal) {
+    const timestamp = new Date(startsAt);
+    if (Number.isNaN(timestamp.valueOf())) throw new BadRequestException('Appointment date is invalid');
+    const order = await this.staffOrder(orderId);
+    if (user.role !== 'ADMIN' && order.assigned_seller_id !== user.userId) {
+      throw new NotFoundException('Order not found');
+    }
+    const { data, error } = await this.supabase.client.rpc('schedule_order_appointment', { p_order_id: orderId, p_buyer_id: order.buyer_id, p_starts_at: timestamp.toISOString() });
     if (error) throw error;
     return data;
   }

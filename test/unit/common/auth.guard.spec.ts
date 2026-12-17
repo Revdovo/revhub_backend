@@ -1,136 +1,113 @@
 import { ExecutionContext, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { AuthGuard, type AuthenticatedRequest } from '../../../src/common/auth/auth.guard';
-import { parseBearerToken, resolvePrincipal } from '../../../src/common/auth/auth.policy';
+import { AuthGuard } from '../../../src/common/auth/auth.guard';
+import { resolvePrincipal } from '../../../src/common/auth/auth.policy';
 import type { SupabaseService } from '../../../src/common/supabase/supabase.service';
 
-describe('Auth Policy & AuthGuard', () => {
-  describe('parseBearerToken', () => {
-    it('extracts token from valid Bearer header and ignores malformed headers', () => {
-      // Arrange & Act & Assert
-      expect(parseBearerToken('Bearer abc.def.ghi')).toBe('abc.def.ghi');
-      expect(parseBearerToken('bearer token-123')).toBe('token-123');
-      expect(parseBearerToken(undefined)).toBeNull();
-      expect(parseBearerToken('Basic abc')).toBeNull();
-      expect(parseBearerToken('Bearer too many parts')).toBeNull();
-    });
+describe('AuthGuard & auth.policy', () => {
+  const makeContext = (authorization?: string): { ctx: ExecutionContext; req: { headers: { authorization?: string }; user?: unknown } } => {
+    const req = { headers: { authorization }, user: undefined };
+    const ctx = {
+      getHandler: () => jest.fn(),
+      getClass: () => jest.fn(),
+      switchToHttp: () => ({ getRequest: () => req }),
+    } as unknown as ExecutionContext;
+    return { ctx, req };
+  };
+
+  it('allows @Public routes without checking Authorization header', async () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(true) } as unknown as Reflector;
+    const guard = new AuthGuard(reflector, {} as SupabaseService);
+    const { ctx } = makeContext();
+    await expect(guard.canActivate(ctx)).resolves.toBe(true);
+  });
+
+  it('throws UnauthorizedException when Authorization header is missing', async () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(false) } as unknown as Reflector;
+    const guard = new AuthGuard(reflector, {} as SupabaseService);
+    const { ctx } = makeContext(undefined);
+    await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('throws UnauthorizedException when token is invalid in Supabase auth.getUser', async () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(false) } as unknown as Reflector;
+    const supabase = {
+      client: { auth: { getUser: jest.fn().mockResolvedValue({ data: { user: null }, error: { status: 401, message: 'bad' } }) } },
+    } as unknown as SupabaseService;
+    const guard = new AuthGuard(reflector, supabase);
+    const { ctx } = makeContext('Bearer bad-token');
+    await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('throws ServiceUnavailableException when profile lookup fails', async () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(false) } as unknown as Reflector;
+    const maybeSingle = jest.fn().mockResolvedValue({ data: null, error: { code: '08000', message: 'conn' } });
+    const supabase = {
+      client: {
+        auth: { getUser: jest.fn().mockResolvedValue({ data: { user: { id: 'u1' } }, error: null }) },
+        from: jest.fn().mockReturnValue({ select: () => ({ eq: () => ({ is: () => ({ maybeSingle }) }) }) }),
+      },
+    } as unknown as SupabaseService;
+    const guard = new AuthGuard(reflector, supabase);
+    const { ctx } = makeContext('Bearer good-token');
+    await expect(guard.canActivate(ctx)).rejects.toThrow(ServiceUnavailableException);
+  });
+
+  it('attaches RequestPrincipal on valid token and active CUSTOMER profile', async () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(false) } as unknown as Reflector;
+    const maybeSingle = jest.fn().mockResolvedValue({ data: { role: 'CUSTOMER' }, error: null });
+    const supabase = {
+      client: {
+        auth: { getUser: jest.fn().mockResolvedValue({ data: { user: { id: 'u1' } }, error: null }) },
+        from: jest.fn().mockReturnValue({ select: () => ({ eq: () => ({ is: () => ({ maybeSingle }) }) }) }),
+      },
+    } as unknown as SupabaseService;
+    const guard = new AuthGuard(reflector, supabase);
+    const { ctx, req } = makeContext('Bearer good-token');
+    await expect(guard.canActivate(ctx)).resolves.toBe(true);
+    expect(req.user).toEqual({ userId: 'u1', role: 'CUSTOMER' });
   });
 
   describe('resolvePrincipal', () => {
-    it('returns principal when token and active user profile role are valid', async () => {
-      // Arrange
-      const getUser = jest.fn().mockResolvedValue({ user: { id: 'u-1' }, error: null });
-      const getProfile = jest.fn().mockResolvedValue({ profile: { role: 'SELLER' }, error: null });
-
-      // Act
-      const result = await resolvePrincipal('Bearer valid-jwt', getUser, getProfile);
-
-      // Assert
-      expect(result).toEqual({ kind: 'principal', principal: { userId: 'u-1', role: 'SELLER' } });
+    it.each(['', 'Basic abc', 'Bearer ', 'Bearer a b'])('rejects malformed auth header %j', async (header) => {
+      const res = await resolvePrincipal(header, jest.fn(), jest.fn());
+      expect(res.kind).toBe('unauthorized');
     });
 
-    it('returns unauthorized when auth fails or profile role is invalid', async () => {
-      // Arrange & Act
-      const missing = await resolvePrincipal(undefined, jest.fn(), jest.fn());
-      const authThrows = await resolvePrincipal('Bearer bad', jest.fn().mockRejectedValue(new Error('net')), jest.fn());
-      const badRole = await resolvePrincipal(
-        'Bearer ok',
-        jest.fn().mockResolvedValue({ user: { id: 'u-2' }, error: null }),
-        jest.fn().mockResolvedValue({ profile: { role: 'GUEST' }, error: null }),
+    it('returns unauthorized when auth.getUser returns transient error without user', async () => {
+      const res = await resolvePrincipal(
+        'Bearer tok',
+        async () => ({ user: null, error: { status: 503, message: 'down' } }),
+        jest.fn(),
       );
-
-      // Assert
-      expect(missing).toEqual({ kind: 'unauthorized' });
-      expect(authThrows).toEqual({ kind: 'unauthorized' });
-      expect(badRole).toEqual({ kind: 'unauthorized' });
+      expect(res.kind).toBe('unauthorized');
     });
 
-    it('returns unavailable when profile lookup errors or throws', async () => {
-      // Arrange
-      const getUser = jest.fn().mockResolvedValue({ user: { id: 'u-3' }, error: null });
-
-      // Act
-      const dbError = await resolvePrincipal(
-        'Bearer ok',
-        getUser,
-        jest.fn().mockResolvedValue({ profile: null, error: { code: '57P01' } }),
+    it('returns unavailable when profile lookup fails with database error', async () => {
+      const res = await resolvePrincipal(
+        'Bearer tok',
+        async () => ({ user: { id: 'u1' }, error: null }),
+        async () => ({ profile: null, error: { code: '08000' } }),
       );
-      const dbThrows = await resolvePrincipal('Bearer ok', getUser, jest.fn().mockRejectedValue(new Error('down')));
-
-      // Assert
-      expect(dbError).toEqual({ kind: 'unavailable' });
-      expect(dbThrows).toEqual({ kind: 'unavailable' });
-    });
-  });
-
-  describe('AuthGuard.canActivate', () => {
-    const makeContext = (headers: Record<string, string | undefined> = {}) => {
-      const req = { headers } as unknown as AuthenticatedRequest;
-      const ctx = {
-        getHandler: () => ({}),
-        getClass: () => ({}),
-        switchToHttp: () => ({ getRequest: () => req }),
-      } as unknown as ExecutionContext;
-      return { ctx, req };
-    };
-
-    it('allows @Public routes without calling Supabase', async () => {
-      // Arrange
-      const reflector = { getAllAndOverride: jest.fn().mockReturnValue(true) } as unknown as Reflector;
-      const supabase = { client: { auth: { getUser: jest.fn() } } } as unknown as SupabaseService;
-      const guard = new AuthGuard(reflector, supabase);
-      const { ctx } = makeContext();
-
-      // Act
-      const allowed = await guard.canActivate(ctx);
-
-      // Assert
-      expect(allowed).toBe(true);
-      expect(supabase.client.auth.getUser).not.toHaveBeenCalled();
+      expect(res.kind).toBe('unavailable');
     });
 
-    it('attaches authenticated principal to request on valid token', async () => {
-      // Arrange
-      const reflector = { getAllAndOverride: jest.fn().mockReturnValue(false) } as unknown as Reflector;
-      const maybeSingle = jest.fn().mockResolvedValue({ data: { role: 'ADMIN' }, error: null });
-      const supabase = {
-        client: {
-          auth: { getUser: jest.fn().mockResolvedValue({ data: { user: { id: 'admin-1' } }, error: null }) },
-          from: jest.fn().mockReturnValue({
-            select: () => ({ eq: () => ({ is: () => ({ maybeSingle }) }) }),
-          }),
-        },
-      } as unknown as SupabaseService;
-      const guard = new AuthGuard(reflector, supabase);
-      const { ctx, req } = makeContext({ authorization: 'Bearer valid-token' });
-
-      // Act
-      const allowed = await guard.canActivate(ctx);
-
-      // Assert
-      expect(allowed).toBe(true);
-      expect(req.user).toEqual({ userId: 'admin-1', role: 'ADMIN' });
-    });
-
-    it('throws UnauthorizedException for missing token and ServiceUnavailableException when profile DB fails', async () => {
-      // Arrange
-      const reflector = { getAllAndOverride: jest.fn().mockReturnValue(false) } as unknown as Reflector;
-      const maybeSingle = jest.fn().mockResolvedValue({ data: null, error: { code: '53300' } });
-      const supabase = {
-        client: {
-          auth: { getUser: jest.fn().mockResolvedValue({ data: { user: { id: 'u-1' } }, error: null }) },
-          from: jest.fn().mockReturnValue({
-            select: () => ({ eq: () => ({ is: () => ({ maybeSingle }) }) }),
-          }),
-        },
-      } as unknown as SupabaseService;
-      const guard = new AuthGuard(reflector, supabase);
-
-      // Act & Assert
-      await expect(guard.canActivate(makeContext({}).ctx)).rejects.toThrow(UnauthorizedException);
-      await expect(guard.canActivate(makeContext({ authorization: 'Bearer tok' }).ctx)).rejects.toThrow(
-        ServiceUnavailableException,
+    it('returns unauthorized when profile is missing (deleted user)', async () => {
+      const res = await resolvePrincipal(
+        'Bearer tok',
+        async () => ({ user: { id: 'u1' }, error: null }),
+        async () => ({ profile: null, error: null }),
       );
+      expect(res.kind).toBe('unauthorized');
+    });
+
+    it('returns principal for SELLER and ADMIN roles', async () => {
+      const res = await resolvePrincipal(
+        'Bearer tok',
+        async () => ({ user: { id: 's1' }, error: null }),
+        async () => ({ profile: { role: 'SELLER' }, error: null }),
+      );
+      expect(res).toEqual({ kind: 'principal', principal: { userId: 's1', role: 'SELLER' } });
     });
   });
 });

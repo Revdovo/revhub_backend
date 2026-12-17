@@ -4,8 +4,8 @@ import { missingPhysicalSpecs } from '../catalog/physical-specs';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
 import type { UploadedProductImage } from './uploaded-product-image';
 
-const MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024;
-const MAX_IMAGE_COUNT = 8;
+const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_COUNT = 6;
 const imageTypes = {
   'image/jpeg': {
     extension: 'jpg',
@@ -77,7 +77,7 @@ export class StaffService {
     if (files.length > MAX_IMAGE_COUNT) throw new BadRequestException(`files: Upload no more than ${MAX_IMAGE_COUNT} images at a time.`);
     const uploads: ProductImageUpload[] = files.map((file) => {
       if (file.size > MAX_IMAGE_SIZE_BYTES || file.buffer.length > MAX_IMAGE_SIZE_BYTES) {
-        throw new BadRequestException('files: Each image must be 10 MB or smaller.');
+        throw new BadRequestException('files: Each image must be 5 MB or smaller.');
       }
       const imageType = Object.hasOwn(imageTypes, file.mimetype)
         ? imageTypes[file.mimetype as keyof typeof imageTypes]
@@ -89,6 +89,9 @@ export class StaffService {
     });
     if (!uploads.length) throw new BadRequestException('files: Select at least one image.');
     return this.repository.uploadProductImages(id, uploads);
+  }
+  deleteProductImage(productId: string, imageId: string) {
+    return this.repository.deleteProductImage(productId, imageId);
   }
   createVehicle(user: RequestPrincipal, input: { vin: string; variantId: string }) { return this.repository.createVehicle(user.userId, { ...input, vin: input.vin.trim().toUpperCase() }); }
   updateVehicle(user: RequestPrincipal, id: string, patch: Record<string, unknown>) {

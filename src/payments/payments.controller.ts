@@ -20,6 +20,10 @@ export class PaymentsController {
   createSession(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: RequestPrincipal) {
     return this.payments.createCheckoutSession(id, user);
   }
+  @ApiBearerAuth() @Roles('CUSTOMER') @Post('orders/:id/verify')
+  verifySession(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: RequestPrincipal, @Query('session_id') sessionId?: string) {
+    return this.payments.verifyCheckoutSession(id, user, sessionId);
+  }
   @ApiBearerAuth() @Roles('CUSTOMER') @Post('orders/:id/local-result')
   localResult(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: RequestPrincipal, @Query('result') result?: string) {
     if (result !== 'success' && result !== 'cancel') throw new BadRequestException('Invalid local payment result');

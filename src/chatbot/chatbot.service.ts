@@ -10,6 +10,40 @@ import { ChatbotThinkingService, detectRiderSwitch, extractSlotsFromText, type T
 import { rankVehicleFits, type VehicleFitAssessment, type RiderUseCase } from './ergonomic-fit';
 import { ChatbotConversationsService } from './chatbot-conversations.service';
 
+export function compactToolResultForPrompt(result: unknown): string {
+  if (!result) return '';
+  const compactItem = (item: any) => {
+    if (!item || typeof item !== 'object') return item;
+    return {
+      name: item.name ?? item.modelName,
+      brand: item.brand,
+      category: item.category,
+      price: item.priceRange ?? item.minPrice ?? item.price,
+      seatHeightMm: item.seatHeightMm,
+      weightKg: item.curbWeightKg,
+      trunkL: item.trunkCapacityL,
+      abs: item.hasAbs,
+      fit: item.fitRating ?? item.fitStatus,
+      note: item.fitSummary ?? item.reason,
+    };
+  };
+  let compact: unknown = result;
+  if (Array.isArray(result)) {
+    compact = result.slice(0, 5).map(compactItem);
+  } else if (typeof result === 'object') {
+    const obj = result as Record<string, unknown>;
+    if (Array.isArray(obj.vehicles)) {
+      compact = { ...obj, vehicles: obj.vehicles.slice(0, 5).map(compactItem) };
+    } else if (Array.isArray(obj.items)) {
+      compact = { ...obj, items: obj.items.slice(0, 5).map(compactItem) };
+    } else if (Array.isArray(obj.recommendations)) {
+      compact = { ...obj, recommendations: obj.recommendations.slice(0, 5).map(compactItem) };
+    }
+  }
+  const serialized = JSON.stringify(compact);
+  return serialized.length > 2000 ? `${serialized.slice(0, 2000)}...` : serialized;
+}
+
 export type ChatState = 'GREETING' | 'NEEDS_DISCOVERY' | 'CONSULTING' | 'RECOMMENDING' | 'COMPARING' | 'HANDOFF' | 'OUT_OF_SCOPE';
 export type ChatStatus = 'NORMAL' | 'HANDOFF' | 'OUT_OF_SCOPE' | 'SPAM';
 
@@ -730,7 +764,7 @@ export class ChatbotService {
     const modelId = runtime?.model_id ?? (providerName === 'mock' ? 'mock' : this.config.get<string>('LLM_DEFAULT_MODEL') ?? '');
 
     if (runtime?.enabled === true && provider && modelId) {
-      const generated = await this.tryGenerateContentWithLlm(
+      let generated = await this.tryGenerateContentWithLlm(
         provider,
         modelId,
         message,
@@ -739,6 +773,17 @@ export class ChatbotService {
         toolExecution,
         runtime,
       );
+      if (!generated && providerName === 'openrouter' && modelId !== 'llama-3.3-70b-instruct:free') {
+        generated = await this.tryGenerateContentWithLlm(
+          provider,
+          'llama-3.3-70b-instruct:free',
+          message,
+          session,
+          thinkingResult,
+          toolExecution,
+          runtime,
+        );
+      }
       if (generated) {
         xmlResult = generated.xml;
         parsedPayload = generated.payload;
@@ -939,7 +984,7 @@ THÔNG TIN KHÁCH ĐÃ CHIA SẺ:
 
 DỮ LIỆU TRA CỨU TỪ HỆ THỐNG (${toolExecution.toolName}):
 ${toolExecution.summary}
-${toolExecution.result ? `Chi tiết: ${JSON.stringify(toolExecution.result)}` : 'Không có danh sách xe kèm theo.'}
+${toolExecution.result ? `Chi tiết: ${compactToolResultForPrompt(toolExecution.result)}` : 'Không có danh sách xe kèm theo.'}
 
 ĐỊNH DẠNG PHẢN HỒI (XML):
 <response>
@@ -960,7 +1005,7 @@ ${toolExecution.result ? `Chi tiết: ${JSON.stringify(toolExecution.result)}` :
 
 TIN NHẮN MỚI NHẤT CỦA KHÁCH: "${userMessage}"`;
 
-      const maxTokens = Math.max(Math.min(Number(runtime.max_output_tokens) || 1024, 2048), 1024);
+      const maxTokens = Math.max(Math.min(Number(runtime.max_output_tokens) || 1536, 2048), 1536);
       const temperature = Math.min(Math.max(Number(runtime.temperature) || 0.3, 0), 2);
 
       const result = await provider.generate(modelId, prompt, maxTokens, temperature);
