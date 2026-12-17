@@ -1,4 +1,4 @@
-import { Controller, Get, Param, ParseUUIDPipe, Post, Query, Body, Patch, Put, Delete } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Param, ParseUUIDPipe, Post, Query, Body, Patch, Put, Delete } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
@@ -12,8 +12,11 @@ import { OrderAppointmentDto } from '../orders/orders.dto';
 @ApiTags('customer') @ApiBearerAuth() @Roles('CUSTOMER') @Controller('customer')
 export class CustomerController {
   constructor(private readonly customer: CustomerService, private readonly ordersService: OrdersService) {}
-  @Get('profile') profile(@CurrentUser() user: RequestPrincipal) { return this.customer.profile(user); }
-  @Patch('profile') updateProfile(@Body() body: CustomerProfilePatchDto, @CurrentUser() user: RequestPrincipal) { return this.customer.updateProfile(body, user); }
+  @Roles('CUSTOMER', 'SELLER', 'ADMIN') @Get('profile') profile(@CurrentUser() user: RequestPrincipal) { return this.customer.profile(user); }
+  @Roles('CUSTOMER', 'SELLER', 'ADMIN') @Patch('profile') updateProfile(@Body() body: CustomerProfilePatchDto, @CurrentUser() user: RequestPrincipal) {
+    if (body.fullName === undefined && body.phone === undefined) throw new BadRequestException('At least one profile field is required');
+    return this.customer.updateProfile(body, user);
+  }
   @Get('cart') cart(@CurrentUser() user: RequestPrincipal) { return this.customer.cart(user); }
   @Put('cart/:modelId') putCart(@Param('modelId', ParseUUIDPipe) modelId: string, @Body() body: CartVariantDto, @CurrentUser() user: RequestPrincipal) { return this.customer.putCart(modelId, body.variantId, user); }
   @Delete('cart/:modelId') deleteCart(@Param('modelId', ParseUUIDPipe) modelId: string, @CurrentUser() user: RequestPrincipal) { return this.customer.deleteCart(modelId, user); }

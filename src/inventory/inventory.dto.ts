@@ -10,7 +10,7 @@ export class CatalogQueryDto {
   @ApiPropertyOptional({ minimum: 0 }) @IsOptional() @Type(() => Number) @IsInt() @Min(0) maxPrice?: number;
   @ApiPropertyOptional({ enum: ['price_asc', 'price_desc', 'rating_desc', 'name_asc'], default: 'name_asc' }) @IsOptional() @IsIn(['price_asc', 'price_desc', 'rating_desc', 'name_asc']) sort = 'name_asc';
   @ApiPropertyOptional({ minimum: 1, maximum: 10000, default: 1 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(10000) page = 1;
-  @ApiPropertyOptional({ minimum: 1, maximum: 1000, default: 20 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(1000) pageSize = 20;
+  @ApiPropertyOptional({ minimum: 1, maximum: 100, default: 20 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20;
 }
 
 export class InventoryQueryDto {
@@ -35,6 +35,7 @@ export class HoldExtendDto {
 
 export class HoldListQueryDto {
   @ApiPropertyOptional({ enum: ['ACTIVE', 'RELEASED', 'EXPIRED', 'CONVERTED'], default: 'ACTIVE' }) @IsOptional() @IsIn(['ACTIVE', 'RELEASED', 'EXPIRED', 'CONVERTED']) status = 'ACTIVE';
+  @ApiPropertyOptional({ format: 'uuid' }) @IsOptional() @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) sellerId?: string;
   @ApiPropertyOptional({ minimum: 1, maximum: 10000, default: 1 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(10000) page = 1;
   @ApiPropertyOptional({ minimum: 1, maximum: 100, default: 20 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20;
 }

@@ -88,12 +88,24 @@ export class CustomerService {
       throw new BadRequestException('A completed order is required to submit a review');
     }
     const { data: order, error: orderError } = await this.supabase.client.from('orders')
-      .select('id,status,order_items!inner(product_id)')
+      .select('id,status,order_items!inner(product_id,vehicle:individual_vehicles(product_variants(product_model_id)))')
       .eq('id', input.orderId).eq('buyer_id', principal.userId).is('deleted_at', null).maybeSingle();
     if (orderError) throw orderError;
     if (!order) throw new NotFoundException('Completed order not found');
     if (order.status !== 'COMPLETED') throw new BadRequestException('A review can only be submitted for a completed order');
-    if (!(order.order_items ?? []).some((item: { product_id: string }) => item.product_id === input.productModelId)) {
+    const matchesProduct = (order.order_items ?? []).some((rawItem) => {
+      const item = rawItem as {
+        product_id?: string | null;
+        vehicle?:
+          | { product_variants?: { product_model_id?: string } | Array<{ product_model_id?: string }> | null }
+          | Array<{ product_variants?: { product_model_id?: string } | Array<{ product_model_id?: string }> | null }>
+          | null;
+      };
+      const vehicle = Array.isArray(item.vehicle) ? item.vehicle[0] : item.vehicle;
+      const variant = Array.isArray(vehicle?.product_variants) ? vehicle?.product_variants[0] : vehicle?.product_variants;
+      return item.product_id === input.productModelId || variant?.product_model_id === input.productModelId;
+    });
+    if (!matchesProduct) {
       throw new BadRequestException('The reviewed product is not part of this order');
     }
     const { data: existingReview, error: reviewError } = await this.supabase.client.from('reviews')

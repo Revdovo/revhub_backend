@@ -4,7 +4,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { SupabaseService } from '../common/supabase/supabase.service';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
 
-type StripeSession = { id: string; url?: string; expires_at?: number; payment_status?: string; amount_total?: number; currency?: string; metadata?: Record<string, string>; client_reference_id?: string };
+type StripeSession = { id: string; status?: string; url?: string; expires_at?: number; payment_status?: string; amount_total?: number; currency?: string; metadata?: Record<string, string>; client_reference_id?: string };
 type StripeRefund = { id: string; status?: string; payment_intent?: string | { id: string }; metadata?: Record<string, string> };
 type StripeErrorPayload = { error?: { type?: string; code?: string; param?: string; message?: string } };
 @Injectable()
@@ -20,6 +20,18 @@ export class PaymentsService {
 
   private enforceRateLimit(key: string) {
     const now = Date.now();
+    if (this.requestTimes.size > 1000) {
+      for (const [entryKey, timestamps] of this.requestTimes) {
+        const active = timestamps.filter((time) => now - time < 60_000);
+        if (active.length === 0) this.requestTimes.delete(entryKey);
+        else this.requestTimes.set(entryKey, active);
+      }
+      while (this.requestTimes.size >= 2000) {
+        const oldestKey = this.requestTimes.keys().next().value;
+        if (!oldestKey) break;
+        this.requestTimes.delete(oldestKey);
+      }
+    }
     const recent = (this.requestTimes.get(key) ?? []).filter((time) => now - time < 60_000);
     if (recent.length >= 10) throw new BadRequestException('Too many payment requests; retry shortly');
     recent.push(now);
@@ -135,7 +147,15 @@ export class PaymentsService {
     if (claimError) throw claimError;
     const claim = claimData as { attempt: { id: string; provider: 'stripe'|'local'; provider_idempotency_key: string; session_id?: string; checkout_url?: string; expires_at: string; amount: number }; reused: boolean };
     const attempt = claim.attempt;
-    if (claim.reused && attempt.session_id && attempt.checkout_url) return { url: attempt.checkout_url, sessionId: attempt.session_id, mode: attempt.provider };
+    if (claim.reused && attempt.session_id && attempt.checkout_url) {
+      if (attempt.provider === 'stripe') {
+        const verification = await this.verifyCheckoutSession(order.id, user, attempt.session_id, true);
+        if (verification.settled) {
+          return { sessionId: attempt.session_id, mode: 'stripe' as const, settled: true, status: verification.status };
+        }
+      }
+      return { url: attempt.checkout_url, sessionId: attempt.session_id, mode: attempt.provider };
+    }
     if (attempt.provider === 'local') {
       const sessionId = `local_${attempt.id}`;
       const url = `${origin}/payment-demo/${order.id}`;
@@ -152,6 +172,160 @@ export class PaymentsService {
     const { error: completeError } = await this.supabase.client.rpc('complete_checkout_session_attempt', { p_attempt_id: attempt.id, p_buyer_id: user.userId, p_session_id: session.id, p_url: session.url, p_expires_at: new Date(session.expires_at * 1000).toISOString() });
     if (completeError) throw completeError;
     return { url: session.url, sessionId: session.id, mode: 'stripe' };
+  }
+
+  private async fetchStripeCheckoutSession(sessionId: string): Promise<StripeSession> {
+    const secret = this.secret('STRIPE_SECRET_KEY');
+    if (!secret) throw new ServiceUnavailableException('Stripe is not configured');
+    const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${secret}` },
+    });
+    if (!response.ok) {
+      this.logger.error(`Stripe checkout verification failed (${response.status})`);
+      throw new ServiceUnavailableException('Payment provider is temporarily unavailable');
+    }
+    return await response.json() as StripeSession;
+  }
+
+  private async hasSettledDepositForSession(orderId: string, sessionId: string): Promise<boolean> {
+    const { data, error } = await this.supabase.client
+      .from('order_payments')
+      .select('id')
+      .eq('order_id', orderId)
+      .eq('payment_kind', 'DEPOSIT')
+      .eq('provider_ref', sessionId)
+      .maybeSingle();
+    if (error) throw error;
+    return Boolean(data);
+  }
+
+  private async settleStripeDeposit(params: {
+    eventId: string;
+    orderId: string;
+    sessionId: string;
+    amount: number;
+    currency: string;
+  }): Promise<{ status: string; alreadySettled: boolean }> {
+    const { data: currentOrder, error: orderError } = await this.supabase.client
+      .from('orders')
+      .select('id,status')
+      .eq('id', params.orderId)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (orderError) throw orderError;
+    if (!currentOrder) throw new NotFoundException('Order not found');
+
+    if (currentOrder.status !== 'PENDING') {
+      const settled = await this.hasSettledDepositForSession(params.orderId, params.sessionId);
+      if (settled) return { status: String(currentOrder.status), alreadySettled: true };
+    }
+
+    const { data: rpcOrder, error: settleError } = await this.supabase.client.rpc('settle_checkout_deposit', {
+      p_event_id: params.eventId,
+      p_order_id: params.orderId,
+      p_session_id: params.sessionId,
+      p_amount: params.amount,
+      p_currency: params.currency,
+      p_demo: false,
+    });
+
+    if (settleError) {
+      const pgError = settleError as { code?: string; message?: string };
+      if (pgError.code === '23514' || /order is not awaiting payment/i.test(pgError.message ?? '')) {
+        const settled = await this.hasSettledDepositForSession(params.orderId, params.sessionId);
+        if (settled) {
+          const { data: latestOrder } = await this.supabase.client
+            .from('orders')
+            .select('status')
+            .eq('id', params.orderId)
+            .maybeSingle();
+          return { status: String(latestOrder?.status ?? 'DEPOSITED'), alreadySettled: true };
+        }
+      }
+      throw settleError;
+    }
+
+    const updatedStatus = (rpcOrder as { status?: string } | null)?.status ?? 'DEPOSITED';
+    return { status: updatedStatus, alreadySettled: false };
+  }
+
+  async verifyCheckoutSession(
+    orderId: string,
+    user: RequestPrincipal,
+    expectedSessionId?: string,
+    skipRateLimit = false,
+  ): Promise<{ status: string; settled: boolean; paymentStatus?: string; sessionStatus?: string }> {
+    if (!skipRateLimit) this.enforceRateLimit(`verify-payment:${user.userId}`);
+
+    const { data: order, error } = await this.supabase.client
+      .from('orders')
+      .select('id,buyer_id,status,deposit_amount')
+      .eq('id', orderId)
+      .eq('buyer_id', user.userId)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (error) throw error;
+    if (!order) throw new NotFoundException('Order not found');
+
+    if (order.status !== 'PENDING') {
+      return { status: String(order.status), settled: order.status !== 'CANCELLED' };
+    }
+
+    const { data: stored, error: storedError } = await this.supabase.client
+      .from('checkout_payment_sessions')
+      .select('order_id,session_id,amount,buyer_id,provider')
+      .eq('order_id', orderId)
+      .eq('buyer_id', user.userId)
+      .maybeSingle();
+    if (storedError) throw storedError;
+    if (!stored || stored.provider !== 'stripe') {
+      return { status: String(order.status), settled: false };
+    }
+
+    const trimmedExpected = expectedSessionId?.trim();
+    if (trimmedExpected && trimmedExpected !== stored.session_id) {
+      throw new BadRequestException('Checkout session does not match this order');
+    }
+
+    if (!this.secret('STRIPE_SECRET_KEY')) {
+      return { status: String(order.status), settled: false };
+    }
+
+    const stripeSession = await this.fetchStripeCheckoutSession(stored.session_id);
+    if (
+      stripeSession.id !== stored.session_id ||
+      stripeSession.client_reference_id !== orderId ||
+      stripeSession.metadata?.order_id !== orderId ||
+      stripeSession.metadata?.buyer_id !== user.userId ||
+      stripeSession.currency?.toLowerCase() !== 'vnd' ||
+      Number(stripeSession.amount_total) !== Number(stored.amount)
+    ) {
+      throw new BadRequestException('Checkout amount, owner, or session does not match');
+    }
+
+    if (!this.verifyPaymentResult(stripeSession.payment_status === 'paid', orderId, stripeSession)) {
+      return {
+        status: String(order.status),
+        settled: false,
+        paymentStatus: stripeSession.payment_status ?? 'unpaid',
+        sessionStatus: stripeSession.status,
+      };
+    }
+
+    const settlement = await this.settleStripeDeposit({
+      eventId: `verify:${stored.session_id}`,
+      orderId,
+      sessionId: stored.session_id,
+      amount: Number(stored.amount),
+      currency: stripeSession.currency ?? 'vnd',
+    });
+
+    return {
+      status: settlement.status,
+      settled: true,
+      paymentStatus: 'paid',
+    };
   }
 
   // TODO(payment-verify): replace this single demo bypass with authoritative Stripe payment verification.
@@ -196,8 +370,13 @@ export class PaymentsService {
       if (error) throw error;
       if (!stored || stored.session_id !== session.id || stored.buyer_id !== session.metadata?.buyer_id || Number(stored.amount) !== Number(session.amount_total)) throw new BadRequestException('Checkout amount, owner, or session does not match');
       if (!this.verifyPaymentResult(session.payment_status === 'paid', orderId, session)) return { received: true };
-      const { error: settleError } = await this.supabase.client.rpc('settle_checkout_deposit', { p_event_id: event.id, p_order_id: orderId, p_session_id: session.id, p_amount: Number(stored.amount), p_currency: session.currency, p_demo: false });
-      if (settleError) throw settleError;
+      await this.settleStripeDeposit({
+        eventId: event.id,
+        orderId,
+        sessionId: session.id,
+        amount: Number(stored.amount),
+        currency: session.currency,
+      });
     } else if (event.type === 'checkout.session.expired') {
       const orderId = session.metadata?.order_id;
       if (orderId) { const { data: stored, error: lookupError } = await this.supabase.client.from('checkout_payment_sessions').select('buyer_id,session_id').eq('order_id', orderId).maybeSingle(); if (lookupError) throw lookupError; if (stored?.session_id === session.id) { const { error } = await this.supabase.client.rpc('cancel_pending_checkout', { p_order_id: orderId, p_buyer_id: stored.buyer_id, p_event_id: event.id }); if (error) throw error; } }

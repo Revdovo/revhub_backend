@@ -17,7 +17,7 @@ export class CatalogService implements OnModuleInit {
 
   async onModuleInit() {
     let timeout: NodeJS.Timeout | undefined;
-    const warmUp = this.list({ page: 1, pageSize: 1000, sort: 'name_asc' } as CatalogQueryDto)
+    const warmUp = this.list({ page: 1, pageSize: 100, sort: 'name_asc' } as CatalogQueryDto)
       .then(() => undefined)
       .catch(() => this.logger.warn('Catalog cache warm-up failed; it will load on the first request'));
     await Promise.race([warmUp, new Promise<void>((resolve) => { timeout = setTimeout(resolve, 1500); })]);

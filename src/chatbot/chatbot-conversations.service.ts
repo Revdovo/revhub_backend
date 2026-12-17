@@ -39,15 +39,12 @@ export class ChatbotConversationsService implements OnModuleInit, OnModuleDestro
   }
 
   async createForCustomer(customerId: string) {
-    const { data: existing } = await this.db.client.from('chatbot_conversations')
-      .select('id,status,created_at')
+    const { count, error: countError } = await this.db.client.from('chatbot_conversations')
+      .select('id', { count: 'exact', head: true })
       .eq('customer_id', customerId)
-      .neq('status', 'CLOSED')
-      .order('updated_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (existing) {
-      return { sessionId: existing.id, status: existing.status as ChatConversationStatus, createdAt: existing.created_at };
+      .in('status', ['AI_ACTIVE', 'WAITING_FOR_SELLER']);
+    if (!countError && (count ?? 0) >= 20) {
+      throw new HttpException('Bạn đã đạt giới hạn số cuộc trò chuyện đang mở.', HttpStatus.TOO_MANY_REQUESTS);
     }
     const accessToken = randomBytes(32).toString('base64url');
     const { data, error } = await this.db.client.from('chatbot_conversations').insert({
@@ -295,7 +292,12 @@ export class ChatbotConversationsService implements OnModuleInit, OnModuleDestro
 
   async returnToAi(id: string, sellerId: string, isAdmin = false) {
     await this.requireSellerOwner(id, sellerId, isAdmin);
-    const { data, error } = await this.db.client.from('chatbot_conversations').update({ status: 'AI_ACTIVE', assigned_seller_id: null, updated_at: new Date().toISOString() }).eq('id', id).eq('status', 'HUMAN_ACTIVE').select('id').maybeSingle();
+    let updateQuery = this.db.client.from('chatbot_conversations')
+      .update({ status: 'AI_ACTIVE', assigned_seller_id: null, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .eq('status', 'HUMAN_ACTIVE');
+    if (!isAdmin) updateQuery = updateQuery.eq('assigned_seller_id', sellerId);
+    const { data, error } = await updateQuery.select('id').maybeSingle();
     if (error) throw new BadRequestException('Không thể trả hội thoại về trợ lý.');
     if (!data) throw new ConflictException('Hội thoại đã thay đổi trạng thái.');
     await this.appendSystemMessage(id, 'Trợ lý AI đã tiếp tục hỗ trợ.');
@@ -304,7 +306,12 @@ export class ChatbotConversationsService implements OnModuleInit, OnModuleDestro
 
   async close(id: string, sellerId: string, isAdmin = false) {
     await this.requireSellerOwner(id, sellerId, isAdmin);
-    const { data, error } = await this.db.client.from('chatbot_conversations').update({ status: 'CLOSED', updated_at: new Date().toISOString() }).eq('id', id).eq('status', 'HUMAN_ACTIVE').select('id').maybeSingle();
+    let updateQuery = this.db.client.from('chatbot_conversations')
+      .update({ status: 'CLOSED', updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .eq('status', 'HUMAN_ACTIVE');
+    if (!isAdmin) updateQuery = updateQuery.eq('assigned_seller_id', sellerId);
+    const { data, error } = await updateQuery.select('id').maybeSingle();
     if (error) throw new BadRequestException('Không thể đóng hội thoại.');
     if (!data) throw new ConflictException('Hội thoại đã thay đổi trạng thái.');
     await this.appendSystemMessage(id, 'Cuộc trò chuyện đã kết thúc.');

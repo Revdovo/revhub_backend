@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Header, Param, ParseUUIDPipe, Post, Query, Sse } from '@nestjs/common';
-import { IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
+import { IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import { Roles } from '../common/auth/roles.decorator';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
@@ -7,7 +7,7 @@ import { ChatbotConversationsService } from './chatbot-conversations.service';
 import { ChatbotRealtimeService } from './chatbot-realtime.service';
 
 class SellerMessageDto { @IsString() @MinLength(1) @MaxLength(1200) message!: string; }
-class SellerProductDto { @IsUUID() productModelId!: string; }
+class SellerProductDto { @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, { message: 'productModelId must be a UUID' }) productModelId!: string; }
 
 @Controller('staff/chats')
 @Roles('SELLER', 'ADMIN')

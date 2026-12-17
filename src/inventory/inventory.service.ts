@@ -69,11 +69,12 @@ export class InventoryService {
     if (error) throw error;
     return data;
   }
-  async listHolds(query: { page: number; pageSize: number; status: string }, principal: RequestPrincipal) {
+  async listHolds(query: { page: number; pageSize: number; status: string; sellerId?: string }, principal: RequestPrincipal) {
     const { error: expireError } = await this.supabase.client.rpc('expire_holds');
     if (expireError) throw expireError;
     let request = this.supabase.client.from('vehicle_holds').select('id,vehicle_id,holder_id,reason,customer_name,customer_phone,deposit_amount,expires_at,status,created_at,vehicle:individual_vehicles!inner(vin,status,product_variants!inner(color,product_models!inner(name,brand)))', { count: 'exact' }).eq('status', query.status);
     if (principal.role !== 'ADMIN') request = request.eq('holder_id', principal.userId);
+    else if (query.sellerId) request = request.eq('holder_id', query.sellerId);
     const from = (query.page - 1) * query.pageSize;
     const { data, error, count } = await request.order('created_at', { ascending: false }).range(from, from + query.pageSize - 1);
     if (error) throw error;

@@ -36,7 +36,18 @@ export class AuthService {
 
   private enforceAuthRateLimit(bucketKey: string, limit: number, windowMs = 60_000): void {
     const now = Date.now();
-    if (this.rateBuckets.size > 2000) this.rateBuckets.clear();
+    if (this.rateBuckets.size >= 2000) {
+      for (const [key, timestamps] of this.rateBuckets) {
+        const active = timestamps.filter((ts) => now - ts < windowMs);
+        if (active.length === 0) this.rateBuckets.delete(key);
+        else this.rateBuckets.set(key, active);
+      }
+      while (this.rateBuckets.size >= 2000) {
+        const oldestKey = this.rateBuckets.keys().next().value;
+        if (!oldestKey) break;
+        this.rateBuckets.delete(oldestKey);
+      }
+    }
     const recent = (this.rateBuckets.get(bucketKey) ?? []).filter((ts) => now - ts < windowMs);
     if (recent.length >= limit) {
       throw new HttpException('Too many authentication attempts. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
@@ -45,8 +56,25 @@ export class AuthService {
     this.rateBuckets.set(bucketKey, recent);
   }
 
-  async requestPasswordReset(email: string) {
+  private async revokeOtherSessions(authorization?: string): Promise<void> {
+    const token = authorization?.match(/^Bearer\s+([^\s]+)$/i)?.[1];
+    if (!token) return;
+    try {
+      const adminAuth = this.supabase.client.auth.admin as unknown as {
+        signOut?: (jwt: string, scope?: 'global' | 'local' | 'others') => Promise<{ error: unknown }>;
+      };
+      if (typeof adminAuth?.signOut === 'function') {
+        const { error } = await adminAuth.signOut(token, 'others');
+        if (error) this.logger.warn('Could not revoke other active sessions after credential change');
+      }
+    } catch {
+      this.logger.warn('Could not revoke other active sessions after credential change');
+    }
+  }
+
+  async requestPasswordReset(email: string, clientIp?: string) {
     const normalized = email.trim().toLowerCase();
+    if (clientIp) this.enforceAuthRateLimit(`reset-ip:${clientIp}`, 15, 60_000);
     this.enforceAuthRateLimit(`reset:${normalized}`, 5, 60_000);
     try {
       const redirectTo = `${this.config?.get<string>('WEB_ORIGIN') ?? this.config?.getOrThrow<string>('WEB_ORIGIN') ?? ''}/reset-password`;
@@ -65,20 +93,25 @@ export class AuthService {
     if (newPassword.length < 8 || newPassword.length > 128) throw new BadRequestException('Password must be between 8 and 128 characters');
     const { error } = await this.supabase.client.auth.admin.updateUserById(principal.userId, { password: newPassword });
     if (error) throw new UnauthorizedException('Password recovery session is invalid or expired');
+    await this.revokeOtherSessions(authorization);
     return { updated: true };
   }
-  async changePassword(currentPassword: string, newPassword: string, principal: RequestPrincipal) {
+  async changePassword(currentPassword: string, newPassword: string, principal: RequestPrincipal, authorization?: string, clientIp?: string) {
+    if (clientIp) this.enforceAuthRateLimit(`pwchange-ip:${clientIp}`, 15, 60_000);
+    this.enforceAuthRateLimit(`pwchange:${principal.userId}`, 5, 60_000);
     if (newPassword.length < 8 || newPassword.length > 128) throw new BadRequestException('Password must be between 8 and 128 characters');
     const { data, error } = await this.supabase.client.auth.admin.getUserById(principal.userId);
-    if (error || !data.user?.email) throw new UnauthorizedException('Current password is incorrect');
+    if (error || !data.user?.email) throw new BadRequestException('Current password is incorrect');
     const { error: verificationError } = await this.createAuthClient().auth.signInWithPassword({ email: data.user.email, password: currentPassword });
-    if (verificationError) throw new UnauthorizedException('Current password is incorrect');
+    if (verificationError) throw new BadRequestException('Current password is incorrect');
     const { error: updateError } = await this.supabase.client.auth.admin.updateUserById(principal.userId, { password: newPassword });
     if (updateError) throw new BadRequestException('Password could not be updated');
+    await this.revokeOtherSessions(authorization);
     return { updated: true };
   }
-  async signUp(input: SignUpDto) {
+  async signUp(input: SignUpDto, clientIp?: string) {
     const email = input.email.trim().toLowerCase();
+    if (clientIp) this.enforceAuthRateLimit(`signup-ip:${clientIp}`, 10, 60_000);
     this.enforceAuthRateLimit(`signup:${email}`, 5, 60_000);
     const { data, error } = await this.createAuthClient().auth.signUp({
       email, password: input.password,
@@ -87,8 +120,9 @@ export class AuthService {
     if (error) throw new BadRequestException(error.message);
     return { user: data.user ? { id: data.user.id, email: data.user.email, role: 'CUSTOMER' } : null, session: data.session, needsEmailConfirmation: !data.session };
   }
-  async signIn(input: SignInDto) {
+  async signIn(input: SignInDto, clientIp?: string) {
     const email = input.email.trim().toLowerCase();
+    if (clientIp) this.enforceAuthRateLimit(`signin-ip:${clientIp}`, 20, 60_000);
     this.enforceAuthRateLimit(`signin:${email}`, 10, 60_000);
     const { data, error } = await this.createAuthClient().auth.signInWithPassword({ email, password: input.password });
     if (error || !data.session || !data.user) throw new UnauthorizedException('Email or password is incorrect');
@@ -97,7 +131,8 @@ export class AuthService {
     if (!profile) throw new UnauthorizedException('Account profile is unavailable');
     return { user: { id: data.user.id, email: data.user.email, ...profile }, session: data.session };
   }
-  async refresh(refreshToken: string) {
+  async refresh(refreshToken: string, clientIp?: string) {
+    if (clientIp) this.enforceAuthRateLimit(`refresh-ip:${clientIp}`, 30, 60_000);
     const { data, error } = await this.createAuthClient().auth.refreshSession({ refresh_token: refreshToken });
     if (error || !data.session) throw new UnauthorizedException('Session expired; please sign in again');
     return { session: data.session };

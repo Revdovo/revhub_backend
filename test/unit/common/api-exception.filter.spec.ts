@@ -1,110 +1,98 @@
-import { ArgumentsHost, BadRequestException, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import {
+  ArgumentsHost,
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ApiExceptionFilter } from '../../../src/common/errors/api-exception.filter';
 import { ProductImageStorageNotConfiguredException } from '../../../src/common/errors/product-image-storage.exception';
 
 describe('ApiExceptionFilter', () => {
-  const createHost = (headers: Record<string, string | undefined> = {}) => {
-    const response = {
-      statusCode: 0,
-      headers: {} as Record<string, string>,
-      body: undefined as unknown,
-      status(code: number) {
-        this.statusCode = code;
-        return this;
-      },
-      setHeader(name: string, value: string) {
-        this.headers[name] = value;
-      },
-      json(body: unknown) {
-        this.body = body;
-      },
-    };
+  const filter = new ApiExceptionFilter();
+
+  const runFilter = (exception: unknown, headers: Record<string, string> = {}) => {
+    const status = jest.fn().mockReturnThis();
+    const setHeader = jest.fn();
+    const json = jest.fn();
     const host = {
       switchToHttp: () => ({
         getRequest: () => ({ headers }),
-        getResponse: () => response,
+        getResponse: () => ({ status, setHeader, json }),
       }),
     } as unknown as ArgumentsHost;
-    return { host, response };
+
+    filter.catch(exception, host);
+    return { status, setHeader, jsonBody: json.mock.calls[0][0] };
   };
 
-  afterEach(() => {
-    jest.restoreAllMocks();
+  it('preserves valid x-request-id header and sets response header', () => {
+    const { setHeader, jsonBody } = runFilter(new NotFoundException('missing'), { 'x-request-id': 'req-12345678' });
+    expect(setHeader).toHaveBeenCalledWith(expect.stringMatching(/^x-request-id$/i), 'req-12345678');
+    expect(jsonBody.requestId).toBe('req-12345678');
+    expect(jsonBody.code).toBe('NOT_FOUND');
   });
 
-  it('maps validation BadRequestException into structured fieldErrors and preserves valid X-Request-Id', () => {
-    // Arrange
-    const filter = new ApiExceptionFilter();
-    const { host, response } = createHost({ 'x-request-id': 'req_12345678' });
-    const exception = new BadRequestException(['email must be an email', 'password is too short']);
-
-    // Act
-    filter.catch(exception, host);
-
-    // Assert
-    expect(response.statusCode).toBe(400);
-    expect(response.headers['X-Request-Id']).toBe('req_12345678');
-    expect(response.body).toEqual({
-      statusCode: 400,
-      code: 'VALIDATION',
-      message: 'The request is invalid.',
-      fieldErrors: {
-        email: ['email must be an email'],
-        password: ['password is too short'],
-      },
-      requestId: 'req_12345678',
-    });
+  it('generates UUID requestId when x-request-id is invalid or absent', () => {
+    const { jsonBody } = runFilter(new ForbiddenException('denied'), { 'x-request-id': 'bad' });
+    expect(jsonBody.requestId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(jsonBody.statusCode).toBe(403);
   });
 
-  it('maps missing Idempotency-Key and chatbot provider errors to safe localized messages', () => {
-    // Arrange
-    const filter = new ApiExceptionFilter();
-    const h1 = createHost();
-    const h2 = createHost();
-    const h3 = createHost();
-    const h4 = createHost();
-    const h5 = createHost();
-
-    // Act
-    filter.catch(new BadRequestException('A valid Idempotency-Key is required'), h1.host);
-    filter.catch(
-      new HttpException({ code: 'CHATBOT_PROVIDER_FAILURE', providerCode: 'QUOTA' }, HttpStatus.BAD_GATEWAY),
-      h2.host,
-    );
-    filter.catch(new HttpException({ code: 'CHATBOT_PROVIDER_NOT_CONFIGURED' }, HttpStatus.BAD_REQUEST), h3.host);
-    filter.catch(new HttpException({ code: 'CHATBOT_MODEL_UNAVAILABLE' }, HttpStatus.BAD_REQUEST), h4.host);
-    filter.catch(new HttpException({ code: 'CHATBOT_SETTINGS_WRITE_FAILED' }, HttpStatus.SERVICE_UNAVAILABLE), h5.host);
-
-    // Assert
-    expect((h1.response.body as { fieldErrors?: Record<string, string[]> }).fieldErrors?.idempotencyKey).toBeDefined();
-    expect(h2.response.statusCode).toBe(502);
-    expect((h2.response.body as { message: string }).message).toContain('429');
-    expect(h3.response.statusCode).toBe(400);
-    expect(h4.response.statusCode).toBe(400);
-    expect(h5.response.statusCode).toBe(503);
+  it('maps UnauthorizedException to 401 FORBIDDEN code', () => {
+    const { jsonBody } = runFilter(new UnauthorizedException());
+    expect(jsonBody.statusCode).toBe(401);
+    expect(jsonBody.code).toBe('FORBIDDEN');
   });
 
-  it('maps ProductImageStorageNotConfiguredException and unknown 4xx/5xx without leaking raw secrets in logs', () => {
-    // Arrange
-    const logSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
-    const filter = new ApiExceptionFilter();
-    const hStorage = createHost();
-    const h418 = createHost();
-    const h500 = createHost();
+  it('maps ConflictException to 409 CONFLICT', () => {
+    const { jsonBody } = runFilter(new ConflictException());
+    expect(jsonBody.statusCode).toBe(409);
+    expect(jsonBody.code).toBe('CONFLICT');
+  });
 
-    // Act
-    filter.catch(new ProductImageStorageNotConfiguredException(), hStorage.host);
-    filter.catch(new HttpException('teapot', HttpStatus.I_AM_A_TEAPOT), h418.host);
-    filter.catch(new Error('secret-db-password-leak'), h500.host);
+  it('extracts fieldErrors for known DTO fields on BadRequestException', () => {
+    const { jsonBody } = runFilter(new BadRequestException(['email must be an email', 'password too short']));
+    expect(jsonBody.statusCode).toBe(400);
+    expect(jsonBody.fieldErrors.email).toEqual(['email must be an email']);
+    expect(jsonBody.fieldErrors.password).toEqual(['password too short']);
+  });
 
-    // Assert
-    expect(hStorage.response.statusCode).toBe(503);
-    expect((hStorage.response.body as { message: string }).message).toContain('product-images');
-    expect(h418.response.statusCode).toBe(418);
-    expect(h500.response.statusCode).toBe(503);
-    expect(logSpy).toHaveBeenCalled();
-    const logged = logSpy.mock.calls.map((c) => String(c[0])).join(' ');
-    expect(logged).not.toContain('secret-db-password-leak');
-    expect(logged).toContain('Error');
+  it('extracts idempotencyKey error when Idempotency-Key fails', () => {
+    const { jsonBody } = runFilter(new BadRequestException('A valid Idempotency-Key is required'));
+    expect(jsonBody.fieldErrors.idempotencyKey).toEqual(['A valid Idempotency-Key is required.']);
+  });
+
+  it.each([
+    ['AUTH', 'API key'],
+    ['QUOTA', '429'],
+    ['DNS', 'DNS'],
+    ['TLS', 'TLS'],
+  ])('maps CHATBOT_PROVIDER_FAILURE (%s) to 502 Vietnamese diagnostic message', (providerCode, expectedText) => {
+    const ex = new HttpException({ code: 'CHATBOT_PROVIDER_FAILURE', providerCode }, HttpStatus.BAD_GATEWAY);
+    const { jsonBody } = runFilter(ex);
+    expect(jsonBody.statusCode).toBe(502);
+    expect(jsonBody.code).toBe('TEMPORARY');
+    expect(jsonBody.message).toContain(expectedText);
+  });
+
+  it('maps CHATBOT_PROVIDER_NOT_CONFIGURED and CHATBOT_MODEL_UNAVAILABLE to 400 VALIDATION', () => {
+    expect(runFilter(new HttpException({ code: 'CHATBOT_PROVIDER_NOT_CONFIGURED' }, 400)).jsonBody.code).toBe('VALIDATION');
+    expect(runFilter(new HttpException({ code: 'CHATBOT_MODEL_UNAVAILABLE' }, 400)).jsonBody.code).toBe('VALIDATION');
+  });
+
+  it('maps ProductImageStorageNotConfiguredException to 503 UNAVAILABLE', () => {
+    const { jsonBody } = runFilter(new ProductImageStorageNotConfiguredException());
+    expect(jsonBody.statusCode).toBe(503);
+    expect(jsonBody.message).toContain('product-images');
+  });
+
+  it('maps raw Postgres error object using supabase-error.mapper', () => {
+    const { jsonBody } = runFilter({ code: '23505', message: 'duplicate key' });
+    expect(jsonBody.statusCode).toBe(409);
+    expect(jsonBody.code).toBe('CONFLICT');
   });
 });

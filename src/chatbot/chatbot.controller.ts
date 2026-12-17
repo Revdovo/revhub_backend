@@ -19,7 +19,7 @@ class BindLegacyDto { @IsString() @MinLength(32) @MaxLength(100) accessToken!: s
 class TestRideRequestDto {
   @IsString() @MinLength(2) @MaxLength(120) name!: string;
   @IsString() @MinLength(8) @MaxLength(32) @Matches(/^[+0-9 ().-]+$/) phone!: string;
-  @IsOptional() @IsUUID() productModelId?: string;
+  @IsOptional() @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, { message: 'productModelId must be a UUID' }) productModelId?: string;
   @IsOptional() @IsString() @MaxLength(160) preferredShowroom?: string;
   @IsString() @MinLength(3) @MaxLength(160) preferredTimeWindow!: string;
   @IsBoolean() consent!: boolean;
@@ -48,7 +48,7 @@ export class ChatbotController {
   }
   @Roles('CUSTOMER') @Post('sessions') createSession(@Req() req: Request, @CurrentUser() user: RequestPrincipal) { this.limit(req); return this.chatbot.createSession(user.userId); }
   @Roles('CUSTOMER') @Get('conversations') history(@CurrentUser() user: RequestPrincipal) { return this.chats.listForCustomer(user.userId); }
-  @Roles('CUSTOMER') @Post('conversations/:id/bind-legacy') bindLegacy(@Param('id', ParseUUIDPipe) id: string, @Body() body: BindLegacyDto, @CurrentUser() user: RequestPrincipal) { return this.chats.bindLegacyConversation(id, body.accessToken, user.userId); }
+  @Roles('CUSTOMER') @Post('conversations/:id/bind-legacy') bindLegacy(@Param('id', ParseUUIDPipe) id: string, @Body() body: BindLegacyDto, @Req() req: Request, @CurrentUser() user: RequestPrincipal) { this.limit(req); return this.chats.bindLegacyConversation(id, body.accessToken, user.userId); }
   @Roles('CUSTOMER') @Get('messages') poll(@Query('sessionId', ParseUUIDPipe) sessionId: string, @Query('after') after: string | undefined, @CurrentUser() user: RequestPrincipal) {
     return this.chats.customerConversation(sessionId, user.userId, after);
   }
@@ -64,7 +64,17 @@ export class ChatbotController {
     const id = `${user.userId}:${body.sessionId}:${key}`;
     const prior = this.idempotent.get(id);
     if (prior) return prior.response;
-    if (this.idempotent.size >= 10_000) throw new HttpException('Too many requests', HttpStatus.TOO_MANY_REQUESTS);
+    let userEntryCount = 0;
+    const userPrefix = `${user.userId}:`;
+    for (const entryKey of this.idempotent.keys()) {
+      if (entryKey.startsWith(userPrefix)) userEntryCount++;
+    }
+    if (userEntryCount >= 30) throw new HttpException('Too many requests', HttpStatus.TOO_MANY_REQUESTS);
+    while (this.idempotent.size >= 10_000) {
+      const oldestKey = this.idempotent.keys().next().value;
+      if (!oldestKey) break;
+      this.idempotent.delete(oldestKey);
+    }
     const response = (async () => {
       const conversation = await this.chats.authorizeCustomerAccount(body.sessionId, user.userId);
       if (conversation.status === 'CLOSED') throw new ConflictException('Cuộc trò chuyện đã kết thúc.');
@@ -111,7 +121,7 @@ export class ChatbotController {
         if (!finalized) await this.chats.releaseAiTurn(body.sessionId, turnToken);
       }
     })();
-    this.idempotent.set(id, { until: now + 1_800_000, response });
+    this.idempotent.set(id, { until: now + 300_000, response });
     void response.catch(() => this.idempotent.delete(id));
     return response;
   }

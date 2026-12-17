@@ -4,41 +4,59 @@ import { RolesGuard } from '../../../src/common/auth/roles.guard';
 import { canAccessRole } from '../../../src/common/auth/roles.policy';
 import type { UserRole } from '../../../src/common/auth/auth.policy';
 
-describe('Roles Policy & RolesGuard', () => {
-  it('canAccessRole validates allowed roles strictly', () => {
-    // Arrange & Act & Assert
-    expect(canAccessRole('ADMIN', ['ADMIN'])).toBe(true);
-    expect(canAccessRole('SELLER', ['SELLER', 'ADMIN'])).toBe(true);
-    expect(canAccessRole('CUSTOMER', ['SELLER', 'ADMIN'])).toBe(false);
-    expect(canAccessRole(undefined, ['CUSTOMER'])).toBe(false);
-  });
-
-  const makeContext = (role?: UserRole) =>
+describe('RolesGuard & roles.policy', () => {
+  const makeContext = (role?: UserRole): ExecutionContext =>
     ({
-      getHandler: () => ({}),
-      getClass: () => ({}),
-      switchToHttp: () => ({
-        getRequest: () => ({ user: role ? { userId: 'u-1', role } : undefined }),
-      }),
+      getHandler: () => jest.fn(),
+      getClass: () => jest.fn(),
+      switchToHttp: () => ({ getRequest: () => ({ user: role ? { userId: 'u1', role } : undefined }) }),
     }) as unknown as ExecutionContext;
 
-  it('allows routes without @Roles metadata', () => {
-    // Arrange
+  it('allows access when no @Roles metadata is present', () => {
     const reflector = { getAllAndOverride: jest.fn().mockReturnValue(undefined) } as unknown as Reflector;
     const guard = new RolesGuard(reflector);
-
-    // Act & Assert
-    expect(guard.canActivate(makeContext('CUSTOMER'))).toBe(true);
+    expect(guard.canActivate(makeContext(undefined))).toBe(true);
   });
 
-  it('allows matching role and throws ForbiddenException for unauthorized role', () => {
-    // Arrange
+  it('allows access when @Roles metadata is an empty array', () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue([]) } as unknown as Reflector;
+    const guard = new RolesGuard(reflector);
+    expect(guard.canActivate(makeContext(undefined))).toBe(true);
+  });
+
+  it('throws ForbiddenException when principal is missing on protected route', () => {
     const reflector = { getAllAndOverride: jest.fn().mockReturnValue(['ADMIN']) } as unknown as Reflector;
     const guard = new RolesGuard(reflector);
-
-    // Act & Assert
-    expect(guard.canActivate(makeContext('ADMIN'))).toBe(true);
-    expect(() => guard.canActivate(makeContext('SELLER'))).toThrow(ForbiddenException);
     expect(() => guard.canActivate(makeContext(undefined))).toThrow(ForbiddenException);
+  });
+
+  it('throws ForbiddenException when CUSTOMER attempts SELLER/ADMIN route', () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(['SELLER', 'ADMIN']) } as unknown as Reflector;
+    const guard = new RolesGuard(reflector);
+    expect(() => guard.canActivate(makeContext('CUSTOMER'))).toThrow(ForbiddenException);
+  });
+
+  it('allows SELLER on SELLER/ADMIN route', () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(['SELLER', 'ADMIN']) } as unknown as Reflector;
+    const guard = new RolesGuard(reflector);
+    expect(guard.canActivate(makeContext('SELLER'))).toBe(true);
+  });
+
+  it('allows ADMIN on ADMIN-only route', () => {
+    const reflector = { getAllAndOverride: jest.fn().mockReturnValue(['ADMIN']) } as unknown as Reflector;
+    const guard = new RolesGuard(reflector);
+    expect(guard.canActivate(makeContext('ADMIN'))).toBe(true);
+  });
+
+  describe('canAccessRole matrix', () => {
+    it.each<[UserRole | undefined, UserRole[], boolean]>([
+      [undefined, ['CUSTOMER'], false],
+      ['CUSTOMER', ['CUSTOMER'], true],
+      ['CUSTOMER', ['ADMIN'], false],
+      ['SELLER', ['SELLER', 'ADMIN'], true],
+      ['ADMIN', ['SELLER', 'ADMIN'], true],
+    ])('canAccessRole(%s, %j) === %s', (role, allowed, expected) => {
+      expect(canAccessRole(role, allowed)).toBe(expected);
+    });
   });
 });
