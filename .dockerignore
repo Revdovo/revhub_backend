@@ -1,8 +1,10 @@
 .git
-.superpowers
 node_modules
 coverage
 dist
+reports
+docs
+test
 .env
 .env.*
 !.env.example
