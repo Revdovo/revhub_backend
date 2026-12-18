@@ -4,8 +4,6 @@
 
 `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` are backend-only. For local UI flow without Stripe, set `PAYMENT_SKIP_VERIFY=true` with `NODE_ENV=development`; this opens a local payment simulation and logs a warning whenever its verification bypass runs. The setting defaults to `false`, and startup rejects it in production. When using Stripe, configure both Stripe variables and set `PAYMENT_SKIP_VERIFY=false`. Hosted Checkout posts signed events to `/api/payments/webhook`; configure the webhook for `checkout.session.completed` and `checkout.session.expired`.
 
-The marked `TODO(payment-verify)` in `src/payments/payments.service.ts` is the single temporary result-check bypass. Replace it with real payment result verification before deploying. Never bypass raw webhook signature validation, session/order association, amount/currency checks, or event deduplication.
-
 NestJS API for the RevHub motorcycle marketplace. The frontend uses this API for customer authentication, catalog and vehicle data, favorites, cart, checkout reservations, order history, seller workflows, admin operations, and the optional motorcycle-advisor chatbot.
 
 ## Setup

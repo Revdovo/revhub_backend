@@ -257,11 +257,11 @@ HƯỚNG DẪN CHỌN TRẠNG THÁI VÀ TOOL:
    - Khách hỏi kiến thức xe máy, kinh nghiệm sử dụng, ưu/nhược điểm (ví dụ: phanh ABS vs CBS, xe điện vs xe xăng, chi phí bảo dưỡng, mới lái nên lưu ý gì, chạy đường xa có mỏi không...).
    - Khách trò chuyện tự nhiên, cảm ơn, xác nhận, bày tỏ phân vân mà KHÔNG yêu cầu liệt kê/gợi ý thêm danh sách xe mới.
    - Nếu khách hỏi thông số 1 mẫu xe cụ thể (ví dụ: "Vision cốp mấy lít?"), chọn tool "get_vehicle_detail". Nếu hỏi chung, chọn tool "none".
-3. NEEDS_DISCOVERY (tool: "none" hoặc "search_vehicles"):
-   - Khách muốn được tư vấn chọn mua xe nhưng chưa nêu rõ nhu cầu cốt lõi (như tầm giá, chiều cao hoặc mục đích đi lại).
-   - Quy tắc an toàn: KHÔNG tự đoán khả năng chống chân khi chưa biết chiều cao và chưa có số đo xác minh.
+3. NEEDS_DISCOVERY (tool: "none"):
+   - Khách muốn được tư vấn chọn mua xe (kể cả đã nêu phân khúc như xe số/tay ga hay ngân sách) nhưng CHƯA biết chiều cao người lái (userHeightCm) hoặc nhu cầu cốt lõi.
+   - Quy tắc an toàn: KHÔNG gọi "search_vehicles" và KHÔNG gợi ý mẫu xe cụ thể khi chưa biết chiều cao người lái.
 4. RECOMMENDING (tool: "search_vehicles"):
-   - CHỈ chọn khi khách thực sự muốn xem/tìm gợi ý xe, hoặc vừa cung cấp/thay đổi tiêu chí tìm kiếm (ngân sách, chiều cao, phân khúc, thương hiệu, cốp rộng, ABS) để tìm mẫu xe phù hợp.
+   - CHỈ chọn khi ĐÃ BIẾT chiều cao người lái (userHeightCm) và khách muốn xem/tìm gợi ý xe, hoặc vừa cung cấp/thay đổi tiêu chí tìm kiếm (ngân sách, chiều cao, phân khúc, thương hiệu, cốp rộng, ABS) để tìm mẫu xe phù hợp.
 5. COMPARING (tool: "compare_vehicles"):
    - Khách yêu cầu so sánh trực tiếp 2-3 mẫu xe cụ thể.
 6. HANDOFF (tool: "request_human_handoff"):
@@ -485,23 +485,34 @@ TRẢ VỀ ĐÚNG ĐỊNH DẠNG XML:
     ));
 
     // State Machine Decision:
-    // If user has not provided height and is not in comparison, transition to NEEDS_DISCOVERY to ask for height!
-    const hasHeight = typeof accumulated.userHeightCm === 'number';
-    const suggestedState = (hasHeight || isOtherVehicles) ? 'RECOMMENDING' : 'NEEDS_DISCOVERY';
+    // Never run search_vehicles or recommend vehicles until rider height (or inseam) is known!
+    const hasHeight = typeof accumulated.userHeightCm === 'number' || typeof accumulated.inseamCm === 'number';
+    if (!hasHeight) {
+      return {
+        intent: 'DISCOVER_USER_NEEDS',
+        safetyCheck: 'PASSED',
+        suggestedState: 'NEEDS_DISCOVERY',
+        riderChange: riderSwitch.riderChange,
+        riderLabel: riderSwitch.riderLabel,
+        extractedSlots: extracted,
+        missingInfo: ['userHeightCm'],
+        reasoning: `Khách hàng quan tâm đến ${category !== 'ALL' ? `phân khúc ${category}` : 'tìm xe'}${budget ? ` tầm giá ${budget.toLocaleString('vi-VN')} đ` : ''} nhưng CHƯA CUNG CẤP CHIỀU CAO NGƯỜI LÁI. Chuyển sang NEEDS_DISCOVERY để hỏi chiều cao trước khi gợi ý xe.`,
+        selectedTool: 'none',
+        toolParameters: {},
+      };
+    }
 
     return {
-      intent: isOtherVehicles ? 'SEARCH_OTHER_VEHICLES' : (hasHeight ? 'SEARCH_VEHICLES' : 'DISCOVER_USER_NEEDS'),
+      intent: isOtherVehicles ? 'SEARCH_OTHER_VEHICLES' : 'SEARCH_VEHICLES',
       safetyCheck: 'PASSED',
-      suggestedState,
+      suggestedState: 'RECOMMENDING',
       riderChange: riderSwitch.riderChange,
       riderLabel: riderSwitch.riderLabel,
       extractedSlots: extracted,
-      missingInfo: hasHeight ? [] : ['userHeightCm'],
-      reasoning: !hasHeight
-        ? `Khách hàng quan tâm đến tầm giá ${budget ? budget.toLocaleString('vi-VN') + ' đ' : ''} nhưng CHƯA CUNG CẤP CHIỀU CAO NGƯỜI LÁI. Theo quy trình State Machine, chuyển sang NEEDS_DISCOVERY để thu thập chiều cao trước khi tính độ chống chân fitTier.`
-        : isOtherVehicles
-          ? `Khách hàng muốn xem các dòng xe khác trong tầm giá ${budget ? budget.toLocaleString('vi-VN') + ' đ' : ''}. Đã có chiều cao ${accumulated.userHeightCm} cm, chuyển sang RECOMMENDING với category ALL.`
-          : `Đã có đầy đủ thông tin (chiều cao ${accumulated.userHeightCm} cm, ngân sách ${budget ? budget.toLocaleString('vi-VN') + ' đ' : ''}). Chuyển sang RECOMMENDING.`,
+      missingInfo: [],
+      reasoning: isOtherVehicles
+        ? `Khách hàng muốn xem các dòng xe khác trong tầm giá ${budget ? budget.toLocaleString('vi-VN') + ' đ' : ''}. Đã có chiều cao ${accumulated.userHeightCm ?? accumulated.inseamCm} cm, chuyển sang RECOMMENDING với category ALL.`
+        : `Đã có chiều cao (${accumulated.userHeightCm ?? accumulated.inseamCm} cm${budget ? `, ngân sách ${budget.toLocaleString('vi-VN')} đ` : ''}). Chuyển sang RECOMMENDING.`,
       selectedTool: 'search_vehicles',
       toolParameters: {
         budgetMaxVnd: budget,
