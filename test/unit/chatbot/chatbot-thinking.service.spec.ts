@@ -109,5 +109,10 @@ describe('ChatbotThinkingService & Slot Extraction', () => {
 
     const recommend = await svc.runThinkingStage('Tôi cao 1m65 tìm xe dưới 40 triệu', [], {}, 'mock', 'mock');
     expect(recommend.selectedTool).toBe('search_vehicles');
+
+    const missingHeight = await svc.runThinkingStage('Mình cần tìm xe số dưới 35 triệu', [], {}, 'mock', 'mock');
+    expect(missingHeight.suggestedState).toBe('NEEDS_DISCOVERY');
+    expect(missingHeight.selectedTool).toBe('none');
+    expect(missingHeight.missingInfo).toEqual(['userHeightCm']);
   });
 });
