@@ -88,7 +88,19 @@ export class ChatbotController {
         const original = result?.parsed;
         const safeParsed = original ? {
           message: customerSafeText(original.message) || 'Mình đang kết nối bạn với nhân viên hỗ trợ trong cuộc trò chuyện này.',
-          recommendations: (original.recommendations ?? []).map((item: any) => ({
+          recommendations: (original.recommendations ?? [])
+            .filter((item: any) => {
+              const tier = String(item?.fitTier ?? '').toUpperCase();
+              if (!tier || tier === 'UNKNOWN') return false;
+              const fit = item?.fitAssessment;
+              if (!fit || fit.fitTier === 'UNKNOWN') return false;
+              return (
+                fit.stopReach?.status !== 'INSUFFICIENT_DATA' &&
+                fit.seatedPosture?.status !== 'INSUFFICIENT_DATA' &&
+                fit.handling?.status !== 'INSUFFICIENT_DATA'
+              );
+            })
+            .map((item: any) => ({
             ...item,
             reason: customerSafeText(item.reason),
             highlight: customerSafeText(item.highlight),

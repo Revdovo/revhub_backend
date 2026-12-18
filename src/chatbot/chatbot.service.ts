@@ -107,9 +107,36 @@ function sessionUseCase(session?: Session): RiderUseCase {
   return value === 'CITY' || value === 'LONG_RIDE' ? value : 'MIXED';
 }
 
+function hasRiderHeight(slots: Record<string, unknown>): boolean {
+  const heightValid = typeof slots.userHeightCm === 'number' && slots.userHeightCm >= 130 && slots.userHeightCm <= 210;
+  const inseamValid = typeof slots.inseamCm === 'number' && slots.inseamCm >= 40 && slots.inseamCm <= 120;
+  return heightValid || inseamValid;
+}
+
+function isRecommendationCardComplete(rec: {
+  name?: string;
+  price?: number;
+  fitTier?: string;
+  fitAssessment?: VehicleFitAssessment;
+}): boolean {
+  if (!rec?.name) return false;
+  const tier = String(rec.fitTier ?? '').toUpperCase();
+  if (!tier || tier === 'UNKNOWN') return false;
+  const fit = rec.fitAssessment;
+  if (!fit || fit.fitTier === 'UNKNOWN') return false;
+  if (
+    fit.stopReach?.status === 'INSUFFICIENT_DATA' ||
+    fit.seatedPosture?.status === 'INSUFFICIENT_DATA' ||
+    fit.handling?.status === 'INSUFFICIENT_DATA'
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function missingAdvisorSlots(slots: Record<string, unknown>) {
   const missing: string[] = [];
-  if (typeof slots.userHeightCm !== 'number' || slots.userHeightCm < 130 || slots.userHeightCm > 210) missing.push('height');
+  if (!hasRiderHeight(slots)) missing.push('height');
   if (!['CITY', 'LONG_RIDE', 'MIXED'].includes(String(slots.useCase))) missing.push('useCase');
   if (typeof slots.budgetMaxVnd !== 'number' || slots.budgetMaxVnd <= 0) missing.push('budget');
   if (!['TRUNK', 'ABS', 'NONE'].includes(String(slots.featurePreference)) && slots.trunkPreference !== true && slots.absPreference !== true) missing.push('features');
@@ -715,6 +742,11 @@ export class ChatbotService {
       summary: 'Không cần tra cứu danh mục xe cho câu hỏi này.',
     };
 
+    if (thinkingResult.selectedTool === 'search_vehicles' && !hasRiderHeight(session.slots)) {
+      thinkingResult.selectedTool = 'none';
+      thinkingResult.suggestedState = 'NEEDS_DISCOVERY';
+    }
+
     if (thinkingResult.selectedTool && thinkingResult.selectedTool !== 'none') {
       toolExecution = await this.toolsService.executeTool(
         thinkingResult.selectedTool,
@@ -744,8 +776,7 @@ export class ChatbotService {
     } else if (isConsulting || thinkingResult.selectedTool === 'none' || thinkingResult.selectedTool === 'get_vehicle_detail') {
       session.state = 'CONSULTING';
     } else {
-      const isOtherVehicles = /xe khác|dòng xe khác|lựa chọn khác|gợi ý khác/i.test(message);
-      if (!session.slots.userHeightCm && !isOtherVehicles) {
+      if (!hasRiderHeight(session.slots)) {
         session.state = 'NEEDS_DISCOVERY';
       } else {
         session.state = 'RECOMMENDING';
@@ -820,8 +851,11 @@ export class ChatbotService {
       xmlResult = formatXmlResponse(parsedPayload);
     }
 
-    // Only attach vehicle cards when a catalog search/compare tool was intentionally run.
-    const shouldAttachCards = ['search_vehicles', 'compare_vehicles'].includes(toolExecution.toolName);
+    // Only attach vehicle cards when a catalog search/compare tool was intentionally run AND rider height + fit data are complete.
+    const shouldAttachCards =
+      ['search_vehicles', 'compare_vehicles'].includes(toolExecution.toolName) &&
+      (session.state === 'RECOMMENDING' || session.state === 'COMPARING') &&
+      hasRiderHeight(session.slots);
     if (shouldAttachCards && Array.isArray(toolExecution.result) && toolExecution.result.length > 0) {
       const useCase: RiderUseCase = session.slots.useCase === 'CITY' || session.slots.useCase === 'LONG_RIDE' ? session.slots.useCase : 'MIXED';
       const ranked = rankVehicleFits({
@@ -834,8 +868,8 @@ export class ChatbotService {
         categoryPreference: typeof session.slots.categoryPreference === 'string' ? session.slots.categoryPreference : undefined,
         brandPreference: typeof session.slots.brandPreference === 'string' ? session.slots.brandPreference : undefined,
       });
-      parsedPayload.recommendations = ranked.slice(0, 3).map(({ vehicle: v, fitAssessment }) => {
-        return {
+      parsedPayload.recommendations = ranked
+        .map(({ vehicle: v, fitAssessment }) => ({
           productModelId: v.id,
           slug: v.slug,
           name: v.name,
@@ -845,25 +879,25 @@ export class ChatbotService {
           reasonCodes: fitAssessment.reasonCodes,
           reason: fitAssessment.summary,
           highlight: v.highlight,
-        };
-      });
+        }))
+        .filter(isRecommendationCardComplete)
+        .slice(0, 3);
 
-      // Guard against hallucinated "no vehicles" text when tool returned actual vehicles
+      // Guard against hallucinated "no vehicles" text when tool returned complete vehicle cards
       if (
+        parsedPayload.recommendations.length > 0 &&
         /không có (mẫu |dòng )?xe|chưa ghi nhận|không tìm thấy/i.test(parsedPayload.message) &&
         !/tuy nhiên|dưới đây|bạn có thể tham khảo|gợi ý/i.test(parsedPayload.message)
       ) {
         const topNames = parsedPayload.recommendations.slice(0, 3).map((r) => `${r.name} (${Number(r.price).toLocaleString('vi-VN')} đ)`).join(', ');
-        parsedPayload.message = session.state === 'NEEDS_DISCOVERY'
-          ? `RevHub hiện có nhiều mẫu xe nổi bật trong tầm giá như: ${topNames}. Để chọn được mẫu xe vừa vặn nhất, tránh bị mỏi lưng hay với chân, bạn cho mình biết chiều cao của bạn khoảng bao nhiêu nhé? Bạn có cần cốp xe rộng hoặc phanh ABS không?`
-          : `Dựa trên dữ liệu thực tế tại hệ thống RevHub, bạn có thể tham khảo các dòng xe nổi bật trong tầm giá: ${topNames}. Bạn có thể ghé showroom ngồi thử trực tiếp để kiểm tra tư thế lái nhé!`;
+        parsedPayload.message = `Dựa trên dữ liệu thực tế tại hệ thống RevHub, bạn có thể tham khảo các dòng xe nổi bật trong tầm giá: ${topNames}. Bạn có thể ghé showroom ngồi thử trực tiếp để kiểm tra tư thế lái nhé!`;
       }
 
       xmlResult = formatXmlResponse(parsedPayload);
     } else {
       parsedPayload.recommendations = [];
       if (session.state === 'RECOMMENDING' || session.state === 'COMPARING') {
-        parsedPayload.message = 'Mình chưa lấy được danh sách xe phù hợp từ dữ liệu hiện có. Bạn có thể điều chỉnh ngân sách hoặc tiếp tục trò chuyện để mình tìm phương án khác.';
+        parsedPayload.message = 'Mình chưa lấy được danh sách xe có đủ thông số phù hợp từ dữ liệu hiện có. Bạn có thể điều chỉnh tiêu chí hoặc tiếp tục trò chuyện để mình tìm phương án khác.';
       }
       xmlResult = formatXmlResponse(parsedPayload);
     }
@@ -960,9 +994,10 @@ ${session.state === 'GREETING' ? `
   - KHÔNG tự ý liệt kê hay chào bán danh sách xe nếu khách không hỏi gợi ý xe.
   - Chỉ hỏi thêm 1 câu gợi mở nhẹ nhàng nếu thật sự hữu ích cho cuộc trò chuyện.
 ` : session.state === 'NEEDS_DISCOVERY' ? `
-* Khách muốn tìm xe nhưng chưa chia sẻ đủ nhu cầu (${heightDisplay}, ngân sách ${budgetDisplay}):
+* Khách muốn tìm xe nhưng chưa chia sẻ đủ nhu cầu (chiều cao: ${heightDisplay}, ngân sách: ${budgetDisplay}):
   - Nếu khách có đặt câu hỏi, hãy giải đáp ngắn gọn trước.
-  - Hỏi tự nhiên tối đa 1–2 thông tin còn thiếu quan trọng nhất (như chiều cao hoặc tầm ngân sách) để tư vấn chuẩn hơn.
+  - TUYỆT ĐỐI KHÔNG liệt kê, gợi ý hay hiển thị bất kỳ mẫu xe cụ thể nào khi chưa biết chiều cao người lái.
+  - Hỏi tự nhiên tối đa 1–2 thông tin còn thiếu quan trọng nhất (bắt buộc hỏi chiều cao nếu chưa có, kèm ngân sách nếu chưa rõ) để tư vấn chuẩn hơn.
   - KHÔNG bịa đặt hay kết luận chống chân khi chưa có số đo xác minh.
 ` : session.state === 'RECOMMENDING' ? `
 * Khách đang cần gợi ý xe (Chiều cao: ${heightDisplay}, Ngân sách: ${budgetDisplay}):
@@ -1106,7 +1141,7 @@ TIN NHẮN MỚI NHẤT CỦA KHÁCH: "${userMessage}"`;
             reasonCodes: fit?.reasonCodes ?? ['COMPARE_MATCH'],
             reason: fit?.summary ?? `Giá ${Number(i.price).toLocaleString('vi-VN')} đ, yên ${i.seatHeightMm || 'chưa có'} mm`,
           };
-        }),
+        }).filter(isRecommendationCardComplete),
         quickReplies: ['Xem chi tiết xe', 'Đến showroom lái thử', 'Gặp chuyên viên tư vấn'],
         handoff: { required: false },
       };
@@ -1134,23 +1169,7 @@ TIN NHẮN MỚI NHẤT CỦA KHÁCH: "${userMessage}"`;
         status: 'NORMAL',
         thought: thinking.reasoning,
         message: `Để mình chọn mẫu xe dễ chống chân và thoải mái nhất cho ${targetRider} trong ${budgetStr}, ${targetRider} cao khoảng bao nhiêu cm và có ưu tiên cốp rộng hay phanh ABS không nhỉ?`,
-        recommendations: items.slice(0, 3).map((v: any) => {
-          const fit = rankVehicleFits(
-            { useCase: sessionUseCase(session) },
-            [{ id: v.id, slug: v.slug || '', name: v.name, brand: v.brand || '', category: v.category || '', price: Number(v.price) || 0, seatHeightMm: v.seatHeightMm || null, curbWeightKg: v.weightKg || null, specs: v.specs || {} }],
-          )[0]?.fitAssessment;
-          return {
-            productModelId: v.id,
-            slug: v.slug,
-            name: v.name,
-            price: v.price,
-            fitTier: fit?.fitTier ?? 'UNKNOWN',
-            fitAssessment: fit,
-            reasonCodes: fit?.reasonCodes ?? ['DISCOVERY_SAMPLE'],
-            reason: fit?.summary ?? 'Chia sẻ chiều cao người lái để ước tính độ vừa vặn chi tiết.',
-            highlight: v.highlight,
-          };
-        }),
+        recommendations: [],
         quickReplies: ['Cao dưới 1m60', 'Cao 1m60 - 1m70', 'Cao trên 1m70', 'Cần cốp rộng & ABS'],
         handoff: { required: false },
       };
@@ -1176,7 +1195,7 @@ TIN NHẮN MỚI NHẤT CỦA KHÁCH: "${userMessage}"`;
       status: 'NORMAL',
       thought: thinking.reasoning,
       message: `Dựa trên nhu cầu của ${targetRider}${heightStr}, mình đề xuất các mẫu xe phù hợp: ${modelNames}. Bạn có thể xem chi tiết ước tính chống chân và trọng lượng bên dưới hoặc đặt lịch ngồi thử tại showroom nhé!`,
-      recommendations: items.slice(0, 3).map((i: any) => {
+      recommendations: items.map((i: any) => {
         const fit = rankVehicleFits(
           {
             userHeightCm: typeof session?.slots?.userHeightCm === 'number' ? session.slots.userHeightCm : undefined,
@@ -1197,7 +1216,7 @@ TIN NHẮN MỚI NHẤT CỦA KHÁCH: "${userMessage}"`;
           reason: fit?.summary ?? 'Thông số tham khảo từ nhà sản xuất.',
           highlight: i.highlight,
         };
-      }),
+      }).filter(isRecommendationCardComplete).slice(0, 3),
       quickReplies: ['So sánh các mẫu trên', 'Xem chi tiết xe', 'Gặp chuyên viên tư vấn'],
       handoff: { required: false },
     };

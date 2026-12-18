@@ -328,7 +328,6 @@ export class PaymentsService {
     };
   }
 
-  // TODO(payment-verify): replace this single demo bypass with authoritative Stripe payment verification.
   private verifyPaymentResult(paid: boolean, orderId: string, session: StripeSession) {
     if (this.config.get<boolean>('PAYMENT_SKIP_VERIFY') === true) {
       if (this.config.get<string>('NODE_ENV') === 'production') throw new ForbiddenException('Payment verification bypass is forbidden in production');
