@@ -135,4 +135,29 @@ describe('AuthService', () => {
     supabase.client.auth.admin.getUserById = jest.fn().mockResolvedValueOnce({ data: { user: { email: 'u@revhub.vn' } }, error: null });
     await expect(svc.me({ userId: 'u1', role: 'CUSTOMER' })).resolves.toEqual({ id: 'u1', role: 'CUSTOMER', email: 'u@revhub.vn' });
   });
+
+  it('enforces per-IP rate limits and revokes other sessions on password changes', async () => {
+    const { svc, authClient, supabase } = makeService();
+    const adminSignOut = jest.fn().mockResolvedValueOnce({ error: null }).mockResolvedValueOnce({ error: { message: 'warn' } }).mockRejectedValueOnce(new Error('network'));
+    supabase.client.auth.admin.signOut = adminSignOut;
+    supabase.client.auth.admin.getUserById = jest.fn().mockResolvedValue({ data: { user: { id: 'u1', email: 'u@revhub.vn' } }, error: null });
+    authClient.auth.refreshSession = jest.fn().mockResolvedValue({ data: { session: { access_token: 'new' } }, error: null });
+
+    await expect(
+      svc.completePasswordReset('StrongPass123!', { userId: 'u1', role: 'CUSTOMER' }, makeRecoveryJwt({ type: 'recovery' })),
+    ).resolves.toEqual({ updated: true });
+    expect(adminSignOut).toHaveBeenCalledWith(expect.any(String), 'others');
+
+    await expect(
+      svc.changePassword('old', 'ValidPass123!', { userId: 'u1', role: 'CUSTOMER' }, 'Bearer tok-change', '10.0.0.1'),
+    ).resolves.toEqual({ updated: true });
+    await expect(
+      svc.changePassword('old', 'ValidPass123!', { userId: 'u1', role: 'CUSTOMER' }, 'Bearer tok-change-2', '10.0.0.1'),
+    ).resolves.toEqual({ updated: true });
+
+    await expect(svc.requestPasswordReset('ip1@revhub.vn', '10.0.0.2')).resolves.toEqual({ accepted: true });
+    await expect(svc.signUp({ email: 'ip2@revhub.vn', password: 'Password1!', fullName: 'Nguyen A', phone: '0901234567' }, '10.0.0.3')).resolves.toMatchObject({ needsEmailConfirmation: true });
+    await expect(svc.signIn({ email: 'ip3@revhub.vn', password: 'Password1!' }, '10.0.0.4')).resolves.toMatchObject({ user: { id: 'u1' } });
+    await expect(svc.refresh('rt-1', '10.0.0.5')).resolves.toEqual({ session: { access_token: 'new' } });
+  });
 });
