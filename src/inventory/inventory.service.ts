@@ -17,11 +17,11 @@ export class InventoryService {
     if (!result) throw new NotFoundException('Vehicle not found');
     return result;
   }
-  async createHold(vehicleId: string, principal: RequestPrincipal, input: { customerName: string; customerPhone: string; durationHours: number; reason?: string }) {
+  async createHold(vehicleId: string, principal: RequestPrincipal, input: { customerName: string; customerPhone: string; durationHours?: number; reason?: string }) {
     const { data, error } = await this.supabase.client.rpc('hold_vehicle_for_customer', {
       p_vehicle_id: vehicleId,
       p_holder_id: principal.userId,
-      p_duration: `${input.durationHours} hours`,
+      p_duration: input.durationHours !== undefined ? `${input.durationHours} hours` : null,
       p_reason: input.reason ?? null,
       p_customer_name: input.customerName,
       p_customer_phone: input.customerPhone,
@@ -72,7 +72,7 @@ export class InventoryService {
   async listHolds(query: { page: number; pageSize: number; status: string; sellerId?: string }, principal: RequestPrincipal) {
     const { error: expireError } = await this.supabase.client.rpc('expire_holds');
     if (expireError) throw expireError;
-    let request = this.supabase.client.from('vehicle_holds').select('id,vehicle_id,holder_id,reason,customer_name,customer_phone,deposit_amount,expires_at,status,created_at,vehicle:individual_vehicles!inner(vin,status,product_variants!inner(color,product_models!inner(name,brand)))', { count: 'exact' }).eq('status', query.status);
+    let request = this.supabase.client.from('vehicle_holds').select('id,vehicle_id,holder_id,reason,customer_name,customer_phone,deposit_amount,deposit_received_at,expires_at,status,created_at,vehicle:individual_vehicles!inner(vin,status,product_variants!inner(color,product_models!inner(name,brand)))', { count: 'exact' }).eq('status', query.status);
     if (principal.role !== 'ADMIN') request = request.eq('holder_id', principal.userId);
     else if (query.sellerId) request = request.eq('holder_id', query.sellerId);
     const from = (query.page - 1) * query.pageSize;

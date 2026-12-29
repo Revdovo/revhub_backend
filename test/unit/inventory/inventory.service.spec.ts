@@ -41,6 +41,9 @@ describe('InventoryService', () => {
     await svc.createHold('veh-1', seller, { customerName: 'An', customerPhone: '0901234567', durationHours: 48, reason: 'Xem xe' });
     expect(rpc).toHaveBeenCalledWith('hold_vehicle_for_customer', expect.objectContaining({ p_vehicle_id: 'veh-1', p_duration: '48 hours' }));
 
+    await svc.createHold('veh-1', seller, { customerName: 'Bình', customerPhone: '0901234568' });
+    expect(rpc).toHaveBeenCalledWith('hold_vehicle_for_customer', expect.objectContaining({ p_vehicle_id: 'veh-1', p_duration: null }));
+
     await svc.extendHold('hold-1', seller, 24);
     expect(rpc).toHaveBeenCalledWith('extend_hold', { p_hold_id: 'hold-1', p_actor_id: 'sale-1', p_additional_hours: 24 });
 

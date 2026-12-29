@@ -284,4 +284,42 @@ describe('PaymentsService', () => {
     await expect(svc.decideDepositRefund('req-3', 'APPROVED', 'ok', admin)).resolves.toEqual({ id: 'req-3', status: 'APPROVED' });
     expect(global.fetch).not.toHaveBeenCalled();
   });
+
+  it('allows an assigned seller or admin to submit a deposit refund request and blocks unassigned sellers', async () => {
+    const seller = { userId: 'sell-1', role: 'SELLER' as const };
+    const orderQuery = (data: unknown, error: unknown = null) => ({
+      select: () => ({ eq: () => ({ is: () => ({ maybeSingle: jest.fn().mockResolvedValue({ data, error }) }) }) }),
+    });
+
+    const { svc, from, rpc } = makeMock();
+    from.mockReturnValueOnce(orderQuery({ id: 'ord-1', buyer_id: 'cust-1', assigned_seller_id: 'sell-1', status: 'DEPOSITED' }));
+    await expect(svc.createStaffDepositRefundRequest('ord-1', 'Khách đổi mẫu xe khác', seller)).resolves.toEqual({ id: 'ref-1' });
+    expect(rpc).toHaveBeenCalledWith('request_deposit_refund', {
+      p_buyer_id: 'cust-1',
+      p_order_id: 'ord-1',
+      p_reason: '[Seller yêu cầu] Khách đổi mẫu xe khác',
+    });
+
+    from.mockReturnValueOnce(orderQuery({ id: 'ord-1', buyer_id: 'cust-1', assigned_seller_id: 'sell-2', status: 'DEPOSITED' }));
+    await expect(svc.createStaffDepositRefundRequest('ord-1', '[Admin yêu cầu] Khách yêu cầu qua hotline', admin)).resolves.toEqual({ id: 'ref-1' });
+    expect(rpc).toHaveBeenLastCalledWith('request_deposit_refund', {
+      p_buyer_id: 'cust-1',
+      p_order_id: 'ord-1',
+      p_reason: '[Admin yêu cầu] Khách yêu cầu qua hotline',
+    });
+
+    from.mockReturnValueOnce(orderQuery({ id: 'ord-2', buyer_id: 'cust-2', assigned_seller_id: 'sell-2', status: 'DEPOSITED' }));
+    await expect(svc.createStaffDepositRefundRequest('ord-2', 'Không phải đơn của seller', seller)).rejects.toThrow(NotFoundException);
+
+    from.mockReturnValueOnce(orderQuery(null));
+    await expect(svc.createStaffDepositRefundRequest('ord-missing', 'Không tồn tại', seller)).rejects.toThrow(NotFoundException);
+
+    const dbErr = new Error('DB read error');
+    from.mockReturnValueOnce(orderQuery(null, dbErr));
+    await expect(svc.createStaffDepositRefundRequest('ord-err', 'Lỗi DB', admin)).rejects.toThrow('DB read error');
+
+    from.mockReturnValueOnce(orderQuery({ id: 'ord-1', buyer_id: 'cust-1', assigned_seller_id: 'sell-1', status: 'DEPOSITED' }));
+    rpc.mockResolvedValueOnce({ data: null, error: new Error('RPC rejected') });
+    await expect(svc.createStaffDepositRefundRequest('ord-1', 'Đơn không hợp lệ', seller)).rejects.toThrow('RPC rejected');
+  });
 });

@@ -48,6 +48,5 @@ Desktop.ini
 !.vscode/extensions.json
 !.vscode/settings.example.json
 
-# Supabase local CLI state (migration files remain tracked)
-supabase/.branches/
-supabase/.temp/
+# Supabase local files
+supabase/

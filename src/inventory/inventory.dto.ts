@@ -25,7 +25,7 @@ export class InventoryQueryDto {
 export class HoldVehicleDto {
   @ApiProperty({ maxLength: 120 }) @IsString() @MaxLength(120) customerName!: string;
   @ApiProperty({ maxLength: 24 }) @IsString() @MaxLength(24) @Matches(/^\+?[0-9 ()-]{9,24}$/) customerPhone!: string;
-  @ApiPropertyOptional({ enum: [24, 48, 72], default: 48 }) @IsOptional() @Type(() => Number) @IsIn([24, 48, 72]) durationHours = 48;
+  @ApiPropertyOptional({ minimum: 1, maximum: 168 }) @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(168) durationHours?: number;
   @ApiPropertyOptional({ maxLength: 240 }) @IsOptional() @IsString() @MaxLength(240) reason?: string;
 }
 

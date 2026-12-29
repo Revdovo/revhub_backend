@@ -1,8 +1,9 @@
-import { Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { SupabaseService } from '../common/supabase/supabase.service';
 import { productImageUrl } from '../common/supabase/product-image';
 import { ProductImageStorageNotConfiguredException } from '../common/errors/product-image-storage.exception';
+import { missingPhysicalSpecs } from '../catalog/physical-specs';
 import type { RequestPrincipal } from '../common/auth/auth.policy';
 
 const CONFIG_KEYS = ['seller_hold_hours', 'checkout_hold_minutes', 'min_deposit_amount', 'avg_gas_price_per_liter'];
@@ -85,6 +86,25 @@ export class StaffRepository {
     };
   }
   async updateProduct(actorId: string, id: string, patch: Record<string, unknown>) {
+    if (patch.isActive === true) {
+      const { data: current, error: currentError } = await this.supabase.client
+        .from('product_models')
+        .select('id,category,specs,product_images(id)')
+        .eq('id', id)
+        .is('deleted_at', null)
+        .maybeSingle();
+      if (currentError) throw currentError;
+      if (!current) throw new NotFoundException('Product not found');
+      const mergedSpecs = patch.specs && typeof patch.specs === 'object' && !Array.isArray(patch.specs)
+        ? patch.specs
+        : current.specs;
+      if (missingPhysicalSpecs(mergedSpecs, current.category).length > 0) {
+        throw new BadRequestException('Cannot activate a product with incomplete physical specifications.');
+      }
+      if (!Array.isArray(current.product_images) || current.product_images.length === 0) {
+        throw new BadRequestException('Cannot activate a product without at least one gallery image.');
+      }
+    }
     const { data, error } = await this.supabase.client.rpc('revhub_admin_update_product', {
       p_actor: actorId,
       p_product_id: id,
@@ -200,6 +220,16 @@ export class StaffRepository {
     if (lookupError) throw lookupError;
     if (!image) throw new NotFoundException('Product image not found');
 
+    const [{ data: product, error: productError }, { count: imageCount, error: countError }] = await Promise.all([
+      this.supabase.client.from('product_models').select('is_active').eq('id', productId).is('deleted_at', null).maybeSingle(),
+      this.supabase.client.from('product_images').select('id', { count: 'exact', head: true }).eq('product_model_id', productId),
+    ]);
+    if (productError) throw productError;
+    if (countError) throw countError;
+    if (product?.is_active && (imageCount ?? 0) <= 1) {
+      throw new BadRequestException('Cannot delete the last image of an active product.');
+    }
+
     const { error: deleteError } = await this.supabase.client
       .from('product_images')
       .delete()
@@ -305,7 +335,18 @@ export class StaffRepository {
     }
     return { ...(updated as Record<string, unknown>), email: patch.email ?? result.user?.email ?? '' };
   }
-  deactivateStaff(actorId: string, id: string, replacementSellerId: string) { return this.mutate(actorId, 'deactivate_staff', id, { replacementSellerId }); }
+  async deactivateStaff(actorId: string, id: string, replacementSellerId: string) {
+    const result = await this.mutate(actorId, 'deactivate_staff', id, { replacementSellerId });
+    try {
+      const { error } = await this.supabase.client.auth.admin.updateUserById(id, { ban_duration: '876000h' });
+      if (error) {
+        this.logger.warn(`Could not ban deactivated staff account ${id} in Supabase Auth: ${error.message}`);
+      }
+    } catch (error) {
+      this.logger.warn(`Failed to revoke Supabase Auth access for deactivated staff ${id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return result;
+  }
 
   async adminOrders(page: number, pageSize: number, actor?: RequestPrincipal) {
     let query = this.supabase.client.from('orders').select('id,buyer_id,assigned_seller_id,order_code,status,total_amount,deposit_amount,checkout_snapshot,created_at,order_items(id,product_id,product_name_snapshot,variant_snapshot,base_price,total_amount)', { count: 'exact' }).is('deleted_at', null);

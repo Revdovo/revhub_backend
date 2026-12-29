@@ -79,6 +79,29 @@ export class PaymentsService {
     return data;
   }
 
+  async createStaffDepositRefundRequest(orderId: string, reason: string, user: RequestPrincipal) {
+    const { data: order, error: orderError } = await this.supabase.client
+      .from('orders')
+      .select('id,buyer_id,assigned_seller_id,status')
+      .eq('id', orderId)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (orderError) throw orderError;
+    if (!order || (user.role !== 'ADMIN' && order.assigned_seller_id !== user.userId)) {
+      throw new NotFoundException('Order not found');
+    }
+    const trimmed = reason.trim();
+    const prefix = user.role === 'SELLER' ? '[Seller yêu cầu] ' : '[Admin yêu cầu] ';
+    const formattedReason = (trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`).slice(0, 1000);
+    const { data, error } = await this.supabase.client.rpc('request_deposit_refund', {
+      p_buyer_id: order.buyer_id,
+      p_order_id: order.id,
+      p_reason: formattedReason,
+    });
+    if (error) throw error;
+    return data;
+  }
+
   async adminRefundRequests(page: number, pageSize: number, status?: string) {
     const size = Math.min(50, Math.max(1, pageSize));
     let query = this.supabase.client.from('deposit_refund_requests').select('id,order_id,buyer_id,amount,reason,status,provider_status,failure_reason,reviewed_at,created_at,order:orders(order_code,status,assigned_seller_id)', { count: 'exact' });

@@ -9,6 +9,7 @@ import { CreateRefundRequestDto, RefundDecisionDto, RefundRequestQueryDto } from
 export class RefundsController {
   constructor(private readonly payments: PaymentsService) {}
   @Roles('CUSTOMER') @Post('customer/orders/:id/refund-requests') request(@Param('id',ParseUUIDPipe) id: string,@Body() body: CreateRefundRequestDto,@CurrentUser() user: RequestPrincipal) { return this.payments.createCustomerDepositRefundRequest(id,body.reason,user); }
+  @Roles('SELLER', 'ADMIN') @Post('staff/orders/:id/refund-requests') requestForStaff(@Param('id', ParseUUIDPipe) id: string, @Body() body: CreateRefundRequestDto, @CurrentUser() user: RequestPrincipal) { return this.payments.createStaffDepositRefundRequest(id, body.reason, user); }
   @Roles('ADMIN') @Get('admin/refund-requests') list(@Query() query: RefundRequestQueryDto) {
     return this.payments.adminRefundRequests(query.page,query.pageSize,query.status);
   }
